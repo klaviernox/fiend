@@ -1,0 +1,228 @@
+import numpy as np
+import pytest
+import torch
+
+from fiend import (
+    BiddingMode,
+    GameState,
+    RolloutBatch,
+    VecEnv,
+    sample_belief_worlds,
+    solve_endgame_state,
+)
+from fiend.bots import RandomBot
+from fiend.cli.play import parse_cards_text
+from fiend.eval import DuplicateEvaluator
+from fiend.models import BeliefNet, OracleCritic, SeatActor
+from fiend.search import BeliefSearchBot, BeliefSearchConfig, BeliefSearchEngine
+
+
+def test_belief_net_oracle_extraction_and_loss():
+    env = VecEnv(num_envs=8, num_threads=2, seed=42, mode=BiddingMode.RANDOM, include_oracle=True)
+    obs = env.reset()
+    o_t = torch.from_numpy(obs["oracle_feats"])
+    extracted = BeliefNet.extract_opponent_hands_from_oracle(o_t).numpy()
+
+    # Verify extracted opponent hands match exact GameState private hands
+    for i in range(8):
+        st = env.state(i)
+        p = int(st.current_player)
+        for rel in range(1, 4):
+            q = (p + rel) % 4
+            assert list(extracted[i, rel - 1]) == list(st.hands[q])
+
+    net = BeliefNet(hist_dim=32, backbone_dim=64, num_res_blocks=1)
+    sf = torch.from_numpy(obs["state_feats"])
+    hr = torch.from_numpy(obs["history_raw"])
+    hl = torch.from_numpy(obs["history_lens"])
+    opp = torch.from_numpy(extracted).to(torch.long)
+
+    own_l, cnt_l = net(sf, hr, hl)
+    assert own_l.shape == (8, 15, 3)
+    assert cnt_l.shape == (8, 3, 15, 9)
+    # Jokers (13, 14) must have zero prob on counts 3..8
+    cnt_p = torch.softmax(cnt_l, dim=-1)
+    assert (cnt_p[:, :, 13:15, 3:] < 1e-6).all()
+
+    loss, metrics = net.compute_loss(sf, hr, hl, opp)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(p.grad).all() for p in net.parameters() if p.grad is not None)
+    assert np.isfinite(metrics["belief/own_nll"])
+
+
+def test_sample_belief_worlds_conservation_and_bias():
+    # Unseen pool: 20 cards total (incl. 2 BJ, 6x3, 6x4, 6x5)
+    unseen = [6, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    opp_counts = [6, 7, 7]
+
+    # Strongly bias BJ (rank 14) to opp 0, and rank 0 ('3') to opp 2
+    probs = np.full((15, 3), 1.0 / 3.0, dtype=np.float32)
+    probs[14] = [0.94, 0.03, 0.03]
+    probs[0] = [0.03, 0.03, 0.94]
+
+    worlds = sample_belief_worlds(unseen, opp_counts, probs, num_worlds=200, seed=123)
+    assert worlds.shape == (200, 3, 15)
+
+    for w in range(200):
+        # Exact card conservation per rank
+        assert worlds[w].sum(axis=0).tolist() == unseen
+        # Exact hand count conservation per opponent
+        assert worlds[w].sum(axis=1).tolist() == opp_counts
+
+    # Check posterior bias worked strongly
+    bj_in_opp0 = worlds[:, 0, 14].sum() / (200.0 * 2.0)
+    r0_in_opp2 = worlds[:, 2, 0].sum() / (200.0 * 6.0)
+    assert bj_in_opp0 > 0.70, f"Expected BJ concentrated in opp 0, got {bj_in_opp0:.2f}"
+    assert r0_in_opp2 > 0.70, f"Expected rank-0 concentrated in opp 2, got {r0_in_opp2:.2f}"
+
+    # Uniform fallback (ownership_probs=None) also strictly conserves counts
+    worlds_u = sample_belief_worlds(unseen, opp_counts, None, num_worlds=32, seed=456)
+    assert worlds_u.shape == (32, 3, 15)
+    for w in range(32):
+        assert worlds_u[w].sum(axis=0).tolist() == unseen
+        assert worlds_u[w].sum(axis=1).tolist() == opp_counts
+
+
+def test_cpp_endgame_exact_solver():
+    # Puzzle 1: Guaranteed Landlord win (Landlord holds 6x2 7x2 8x2 + soft 4-bomb 2x2 SJ BJ, opponents have no bombs)
+    st1 = GameState()
+    st1.setup_custom_playing(
+        hands=[
+            parse_cards_text("6x2 7x2 8x2 2x2 SJ BJ"),
+            parse_cards_text("Ax2 Kx2 9x3"),
+            parse_cards_text("Qx3 Jx2 10x2"),
+            parse_cards_text("8x3 7 6 3x2"),
+        ],
+        bottom_cards=parse_cards_text("3 4 5 6 7 8 9 10"),
+        landlord=0,
+        current_player=0,
+        bid_val=2,
+    )
+    res1 = solve_endgame_state(st1, max_nodes=50000, max_voluntary_wild=1)
+    assert res1.outcome == 1, f"Expected guaranteed Landlord win (+1), got {res1.outcome}"
+    assert res1.has_best_action
+
+    # Puzzle 2: Guaranteed Peasant win (Landlord has weak singles 3, 4; Down has 2, A -> cannot stop Down)
+    st2 = GameState()
+    st2.setup_custom_playing(
+        hands=[
+            parse_cards_text("3 4"),
+            parse_cards_text("A 2"),
+            parse_cards_text("5 6"),
+            parse_cards_text("7 8"),
+        ],
+        bottom_cards=parse_cards_text("9 10 J Q K A 2 SJ"),
+        landlord=0,
+        current_player=0,
+        bid_val=1,
+    )
+    res2 = solve_endgame_state(st2, max_nodes=50000, max_voluntary_wild=1)
+    assert res2.outcome == -1, f"Expected guaranteed Peasant win (-1), got {res2.outcome}"
+
+
+def test_rollout_batch_and_belief_search_bot_smoke():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    actors = [SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1).to(device).eval() for _ in range(4)]
+    critic = OracleCritic(hist_dim=32, backbone_dim=64, num_res_blocks=1).to(device).eval()
+    belief = BeliefNet(hist_dim=32, backbone_dim=64, num_res_blocks=1).to(device).eval()
+
+    cfg = BeliefSearchConfig(
+        top_k=4,
+        skip_threshold=0.99,  # force search to trigger
+        num_worlds=4,
+        rollout_depth=2,
+        use_endgame_solver=True,
+        endgame_card_threshold=24,
+        endgame_max_nodes=5000,
+        history_window=16,
+        num_threads=2,
+        use_bf16=False,
+    )
+    engine = BeliefSearchEngine(actors, critic, belief_net=belief, cfg=cfg, device=device)
+
+    st = GameState()
+    st.reset(101, BiddingMode.RANDOM)
+    acts = st.legal_actions()
+    res = engine.search_state(st, acts)
+    assert 0 <= res.best_action_idx < len(acts)
+    assert res.used_search
+    assert len(res.candidates) >= 2
+
+    # Endgame search smoke test on small puzzle
+    st_eg = GameState()
+    st_eg.setup_custom_playing(
+        hands=[
+            parse_cards_text("6x2 7x2 8x2 2x2 SJ BJ"),
+            parse_cards_text("Ax2 Kx2"),
+            parse_cards_text("Qx2 Jx2"),
+            parse_cards_text("9x2 3x2"),
+        ],
+        bottom_cards=parse_cards_text("3 4 5 6 7 8 9 10"),
+        landlord=0,
+        current_player=0,
+    )
+    res_eg = engine.search_state(st_eg, st_eg.legal_actions())
+    assert res_eg.used_search and res_eg.used_endgame
+    assert res_eg.endgame_solved_frac > 0.5
+
+    # Verify BeliefSearchBot runs cleanly inside DuplicateEvaluator (including max_voluntary_wild=1 passthrough)
+    bot = BeliefSearchBot(actors, critic, belief_net=belief, cfg=cfg, device=device, name="SearchSmoke")
+    ev = DuplicateEvaluator(batch_deals=4, num_threads=2, history_window=16, max_voluntary_wild=1, include_oracle=False)
+    eval_res = ev.evaluate(bot, RandomBot(seed=1), num_deals=4, base_seed=500)
+    assert eval_res.num_deals == 4
+    assert bot.engine.searched_decisions > 0
+
+
+def test_rollout_batch_bottom_card_hard_constraint():
+    # Deal a real game and advance to a peasant's turn (before Landlord plays bottom cards)
+    st = GameState()
+    found_seed = None
+    for seed in range(1, 200):
+        st.reset(seed, BiddingMode.RANDOM)
+        ll = int(st.landlord)
+        # Find a deal where bottom_cards contains at least one BJ (rank 14) or SJ (rank 13)
+        if st.bottom_cards[14] > 0:
+            # Let landlord play a single non-BJ card so it becomes peasant (ll+1)%4's turn
+            acts = st.legal_actions()
+            chosen = next((a for a in acts if (not a.logic.is_pass()) and a.phys[14] == 0 and a.total <= 2), None)
+            if chosen is not None:
+                st.step_play(chosen, validate=False)
+                if not st.done and int(st.current_player) != ll:
+                    found_seed = seed
+                    break
+    assert found_seed is not None
+
+    p = int(st.current_player)
+    ll = int(st.landlord)
+    ll_rel = (ll - p + 4) % 4
+    known_ll = [max(0, int(st.bottom_cards[r]) - int(st.played_cards[ll][r])) for r in range(15)]
+    assert known_ll[14] >= 1
+
+    # Adversarially set ownership_probs to push BJ (rank 14) AWAY from landlord to test hard constraint!
+    adv_probs = np.full((15, 3), 1.0 / 3.0, dtype=np.float32)
+    adv_probs[14] = [0.499, 0.499, 0.499]
+    adv_probs[14, ll_rel - 1] = 0.0001
+
+    acts = st.legal_actions()
+    # Pick PASS (idx 0) so no cards leave landlord's hand during step_play(candidate)
+    assert acts[0].logic.is_pass()
+    batch = RolloutBatch(
+        root_state=st,
+        candidate_actions=[acts[0]],
+        ownership_probs=adv_probs,
+        num_worlds_per_action=64,
+        seed=999,
+        history_window=16,
+        max_voluntary_wild=4,
+        num_threads=4,
+    )
+    for w in range(64):
+        wst = batch.state(w)
+        # Every sampled world must still satisfy card conservation and keep all unplayed bottom cards
+        # (Wait: prepare_world may auto-advance forced moves if any; check hands[ll] + played_cards[ll] >= bottom_cards)
+        assert wst.check_card_conservation()
+        for r in range(15):
+            assert int(wst.hands[ll][r]) + int(wst.played_cards[ll][r]) >= int(st.bottom_cards[r]), (
+                f"World {w} violated bottom-card hard constraint on rank {r}"
+            )

@@ -28,9 +28,11 @@ from fiend import (
 )
 from fiend.bots.heuristic_bot import HeuristicBot
 from fiend.models.actor import SeatActor
+from fiend.models.belief import BeliefNet
 from fiend.models.bidder import BiddingNet, HeuristicBidder
 from fiend.models.critic import OracleCritic
 from fiend.models.ragged import segmented_log_softmax
+from fiend.search import BeliefSearchConfig, BeliefSearchEngine, SearchResult
 
 RANK_NAMES = ("3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "2", "SJ", "BJ")
 NAME_TO_RANK = {name: i for i, name in enumerate(RANK_NAMES)}
@@ -119,16 +121,23 @@ class AIInspector:
         ckpt_path: Optional[str | Path] = None,
         device: str = "cpu",
         history_window: int = 24,
+        belief_ckpt: Optional[str | Path] = None,
+        use_search: bool = False,
+        search_cfg: Optional[BeliefSearchConfig] = None,
     ) -> None:
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
         self.history_window = history_window
         self.has_neural_play = False
         self.has_neural_critic = False
         self.has_neural_bidder = False
+        self.has_belief_net = False
 
         self.actors: List[SeatActor] = []
         self.critic: Optional[OracleCritic] = None
         self.bidder: Optional[BiddingNet] = None
+        self.belief_net: Optional[BeliefNet] = None
+        self.search_engine: Optional[BeliefSearchEngine] = None
+        self.last_search_result: Optional[SearchResult] = None
         self.heuristic_bot = HeuristicBot(name="HeuristicBot")
         self.heuristic_bidder = HeuristicBidder(name="HeuristicBidder")
         self.prior_tau = 0.0
@@ -149,6 +158,22 @@ class AIInspector:
                 self.bidder = BiddingNet().to(self.device).eval()
                 self.bidder.load_state_dict(payload["bidder"])
                 self.has_neural_bidder = True
+
+        if belief_ckpt:
+            bp = torch.load(belief_ckpt, map_location=self.device, weights_only=True)
+            sd = bp["belief"] if "belief" in bp else bp
+            self.belief_net = BeliefNet().to(self.device).eval()
+            self.belief_net.load_state_dict(sd)
+            self.has_belief_net = True
+
+        if use_search and self.has_neural_play and self.has_neural_critic and self.critic is not None:
+            self.search_engine = BeliefSearchEngine(
+                self.actors,
+                self.critic,
+                belief_net=self.belief_net,
+                cfg=search_cfg or BeliefSearchConfig(history_window=history_window),
+                device=self.device,
+            )
 
     @torch.no_grad()
     def predict_landlord_win_prob(self, st: GameState) -> Optional[float]:
@@ -189,6 +214,33 @@ class AIInspector:
         return chosen, [(b, 1.0 if b == chosen else 0.0) for b in lb], None
 
     @torch.no_grad()
+    def inspect_belief(self, st: GameState) -> Optional[List[str]]:
+        """Return concise opponent hand & bomb-threat summary predicted by BeliefNet (imperfect info)."""
+        if not self.has_belief_net or self.belief_net is None or st.phase != Phase.PLAYING:
+            return None
+        s_feat = torch.from_numpy(encode_state_feature(st)).unsqueeze(0).to(self.device)
+        h_raw, h_len = encode_history_raw(st, self.history_window)
+        h_t = torch.from_numpy(h_raw).unsqueeze(0).to(self.device)
+        hl_t = torch.tensor([h_len], dtype=torch.int32, device=self.device)
+        pred = self.belief_net.predict_full(s_feat, h_t, hl_t)
+        exp_c = pred["expected_counts"][0].cpu().numpy()   # [3, 15]
+        bomb_p = pred["bomb_probs"][0].cpu().numpy()       # [3, 13]
+
+        p = int(st.current_player)
+        ll = int(st.landlord)
+        lines: List[str] = []
+        for rel in range(1, 4):
+            q = (p + rel) % 4
+            role = ROLE_NAMES[(q - ll + 4) % 4]
+            e_bj = float(exp_c[rel - 1, 14])
+            e_sj = float(exp_c[rel - 1, 13])
+            e_2 = float(exp_c[rel - 1, 12])
+            bombs = [f"{RANK_NAMES[r]}({bomb_p[rel - 1, r]*100:.0f}%)" for r in range(13) if bomb_p[rel - 1, r] >= 0.35]
+            b_str = ", ".join(bombs) if bombs else "无明显炸弹"
+            lines.append(f"P{q}({role}): 预期大王={e_bj:.2f} 小王={e_sj:.2f} 2={e_2:.2f} | 炸弹预警: {b_str}")
+        return lines
+
+    @torch.no_grad()
     def inspect_play(
         self,
         st: GameState,
@@ -196,9 +248,19 @@ class AIInspector:
         top_k: int = 5,
     ) -> Tuple[int, List[Tuple[int, Action, float]], Optional[float]]:
         """Return (chosen_idx, top_k_list[(idx, action, prob)], ll_win_prob)."""
+        self.last_search_result = None
         ll_prob = self.predict_landlord_win_prob(st)
         if len(actions) == 1:
             return 0, [(0, actions[0], 1.0)], ll_prob
+
+        if self.search_engine is not None:
+            sres = self.search_engine.search_state(st, actions)
+            self.last_search_result = sres
+            if sres.candidates:
+                top_list = [(idx, actions[idx], ev if sres.used_search else pr) for (idx, pr, ev, _comb) in sres.candidates[:top_k]]
+            else:
+                top_list = [(sres.best_action_idx, actions[sres.best_action_idx], 1.0)]
+            return sres.best_action_idx, top_list, ll_prob
 
         if self.has_neural_play:
             rel_seat = (st.current_player - st.landlord + 4) % 4
@@ -290,7 +352,19 @@ def load_endgame_puzzle(st: GameState, path: str | Path) -> None:
 
 
 def run_cli(args: argparse.Namespace) -> None:
-    inspector = AIInspector(ckpt_path=args.ckpt or None, device=args.device)
+    search_cfg = BeliefSearchConfig(
+        top_k=args.search_top_k,
+        num_worlds=args.search_worlds,
+        rollout_depth=args.search_depth,
+        use_endgame_solver=not args.no_endgame,
+    )
+    inspector = AIInspector(
+        ckpt_path=args.ckpt or None,
+        device=args.device,
+        belief_ckpt=args.belief_ckpt or None,
+        use_search=args.search,
+        search_cfg=search_cfg,
+    )
     st = GameState()
     if args.puzzle:
         load_endgame_puzzle(st, args.puzzle)
@@ -304,8 +378,13 @@ def run_cli(args: argparse.Namespace) -> None:
     ll_curve: List[float] = []
 
     print("=" * 72)
+    search_tag = (
+        f"搜索开(W={args.search_worlds},D={args.search_depth},Belief={'有' if inspector.has_belief_net else '均匀'})"
+        if inspector.search_engine is not None
+        else "纯策略直推"
+    )
     print(
-        f"宁波斗地主 CLI | 模型: {args.ckpt or 'HeuristicBot(内置)'} | "
+        f"宁波斗地主 CLI | 模型: {args.ckpt or 'HeuristicBot(内置)'} | {search_tag} | "
         f"人类座位: {'观战模式' if human_seat < 0 else f'玩家 {human_seat}'} | 透视面板: {'开' if xray_on else '关'}"
     )
     print("=" * 72)
@@ -373,9 +452,21 @@ def run_cli(args: argparse.Namespace) -> None:
             if xray_on:
                 if ll_curve:
                     print("  " + render_winrate_sparkline(ll_curve))
-                print("  [AI透视 Top-5 推荐]:")
-                for rank_i, (a_idx, act, prob) in enumerate(top_k, 1):
-                    print(f"    #{rank_i} [编号 {a_idx:4d}] {prob*100:5.1f}% -> {format_action(act)}")
+                belief_lines = inspector.inspect_belief(st)
+                if belief_lines:
+                    print("  [BeliefNet 对手手牌推断]:")
+                    for bl in belief_lines:
+                        print(f"    {bl}")
+                sres = inspector.last_search_result
+                if sres is not None and sres.used_search:
+                    eg_s = f" | 残局精确求解({sres.endgame_solved_frac*100:.0f}%)" if sres.used_endgame else ""
+                    print(f"  [AI 搜索评估 Top-{min(5, len(sres.candidates))} | {sres.elapsed_ms:.1f}ms{eg_s}]:")
+                    for rank_i, (a_idx, pr, ev, _comb) in enumerate(sres.candidates[:5], 1):
+                        print(f"    #{rank_i} [编号 {a_idx:4d}] 胜率EV={ev*100:5.1f}% (先验={pr*100:4.1f}%) -> {format_action(acts[a_idx])}")
+                else:
+                    print("  [AI透视 Top-5 推荐]:")
+                    for rank_i, (a_idx, act, prob) in enumerate(top_k, 1):
+                        print(f"    #{rank_i} [编号 {a_idx:4d}] {prob*100:5.1f}% -> {format_action(act)}")
 
             # Show first 20 e=0 actions as default quick menu
             e0_indices = [i for i, a in enumerate(acts) if a.logic.voluntary_wild == 0]
@@ -425,9 +516,17 @@ def run_cli(args: argparse.Namespace) -> None:
             if xray_on:
                 if ll_curve:
                     print("  " + render_winrate_sparkline(ll_curve))
-                for rank_i, (a_idx, act, prob) in enumerate(top_k, 1):
-                    mark = "*" if a_idx == chosen_idx else " "
-                    print(f"   {mark}#{rank_i} {prob*100:5.1f}% -> {format_action(act)}")
+                sres = inspector.last_search_result
+                if sres is not None and sres.used_search:
+                    eg_s = f" | 残局求解={sres.endgame_solved_frac*100:.0f}%" if sres.used_endgame else ""
+                    print(f"  [搜索 {sres.elapsed_ms:.1f}ms{eg_s}]")
+                    for rank_i, (a_idx, pr, ev, _comb) in enumerate(sres.candidates[:5], 1):
+                        mark = "*" if a_idx == chosen_idx else " "
+                        print(f"   {mark}#{rank_i} EV={ev*100:5.1f}% (先验={pr*100:4.1f}%) -> {format_action(acts[a_idx])}")
+                else:
+                    for rank_i, (a_idx, act, prob) in enumerate(top_k, 1):
+                        mark = "*" if a_idx == chosen_idx else " "
+                        print(f"   {mark}#{rank_i} {prob*100:5.1f}% -> {format_action(act)}")
 
         st.step_play(acts[chosen_idx], validate=False)
 
@@ -441,8 +540,14 @@ def run_cli(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Milestone 5: 宁波斗地主终端人机对战与 AI 思考透视复盘工具")
+    p = argparse.ArgumentParser(description="FIEND: 宁波斗地主终端人机对战与 AI 思考透视复盘工具")
     p.add_argument("--ckpt", type=str, default="", help="模型 Checkpoint 路径 (留空则使用内置 HeuristicBot)")
+    p.add_argument("--belief-ckpt", type=str, default="", help="可选 BeliefNet Checkpoint 路径")
+    p.add_argument("--search", action="store_true", help="启用推理期 Belief-Guided 搜索 + C++ 残局求解器")
+    p.add_argument("--search-top-k", type=int, default=8, help="搜索评估的 Top-K 候选动作数")
+    p.add_argument("--search-worlds", type=int, default=64, help="每个候选动作采样的对手手牌世界数 W")
+    p.add_argument("--search-depth", type=int, default=8, help="GPU 批量前瞻步数 D")
+    p.add_argument("--no-endgame", action="store_true", help="禁用 C++ 残局精确 Alpha-Beta 求解器")
     p.add_argument("--seat", type=int, default=0, choices=[0, 1, 2, 3], help="人类玩家座位 (0..3)")
     p.add_argument("--watch", action="store_true", help="纯 AI 4 席位观战复盘模式")
     p.add_argument("--mode", type=str, default="random", choices=["random", "standard"], help="对局模式")

@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from fiend import (
+    Action,
+    GameState,
+    RolloutBatch,
+    WinnerTeam,
+    encode_history_raw,
+    encode_state_feature,
+)
+from fiend.bots.heuristic_bot import BaseBot
+from fiend.bots.policy_bot import slice_ragged_obs_to_device
+from fiend.models.actor import SeatActor
+from fiend.models.belief import BeliefNet
+from fiend.models.critic import OracleCritic
+from fiend.models.ragged import segmented_log_softmax, segmented_sample
+
+
+@dataclass
+class BeliefSearchConfig:
+    top_k: int = 8                      # Max candidate root moves to evaluate via search
+    top_p: float = 0.98                 # Cumulative policy mass cutoff (keeps >= 2 candidates)
+    skip_threshold: float = 0.92        # Skip search if Top-1 policy prob >= skip_threshold
+    num_worlds: int = 64                # Number of Belief-sampled worlds per candidate (W)
+    rollout_depth: int = 8              # Plies of batched SeatActor lookahead before OracleCritic (D)
+    prior_weight: float = 0.02          # Mild log-prior tie-breaker weight
+    use_endgame_solver: bool = True     # Switch to exact C++ Alpha-Beta solver in endgame
+    endgame_card_threshold: int = 28    # Trigger endgame solver when total cards across 4 players <= threshold
+    endgame_max_nodes: int = 80000      # Per-world node budget for C++ endgame solver
+    endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver
+    history_window: int = 24
+    num_threads: int = 12
+    use_bf16: bool = True
+    seed: int = 2026
+
+
+@dataclass
+class SearchResult:
+    best_action_idx: int
+    used_search: bool
+    used_endgame: bool
+    endgame_solved_frac: float
+    elapsed_ms: float
+    # List of (global_action_idx, policy_prob, search_win_prob, combined_score)
+    candidates: List[Tuple[int, float, float, float]] = field(default_factory=list)
+
+
+class BeliefSearchEngine:
+    """Inference-time Belief-Guided Rollout Search + C++ Exact Endgame Solver.
+
+    Combines:
+      1. SeatActor policy prior (adaptive skip when Top-1 >= skip_threshold)
+      2. BeliefNet posterior -> C++ zero-rejection weighted determinizer (W plausible worlds)
+      3. Batched GPU SeatActor lookahead (rollout_depth plies) + OracleCritic leaf evaluation
+      4. C++ Alpha-Beta exact endgame solver when total remaining cards <= endgame_card_threshold
+    """
+
+    def __init__(
+        self,
+        actors: List[SeatActor],
+        critic: OracleCritic,
+        belief_net: Optional[BeliefNet] = None,
+        cfg: Optional[BeliefSearchConfig] = None,
+        device: str | torch.device = "cuda",
+    ) -> None:
+        assert len(actors) == 4
+        self.actors = [a.eval() for a in actors]
+        self.critic = critic.eval()
+        self.belief_net = belief_net.eval() if belief_net is not None else None
+        self.cfg = cfg or BeliefSearchConfig()
+        self.device = torch.device(device if (str(device) != "cuda" or torch.cuda.is_available()) else "cpu")
+        self.use_bf16 = self.cfg.use_bf16 and (self.device.type == "cuda")
+        self._rng = np.random.default_rng(self.cfg.seed)
+
+        # Live profiling counters
+        self.total_decisions = 0
+        self.searched_decisions = 0
+        self.endgame_decisions = 0
+        self.total_search_ms = 0.0
+
+    def reset_stats(self) -> None:
+        self.total_decisions = 0
+        self.searched_decisions = 0
+        self.endgame_decisions = 0
+        self.total_search_ms = 0.0
+
+    @torch.no_grad()
+    def _evaluate_worlds_batched(
+        self,
+        root_state: GameState,
+        candidate_actions: List[Action],
+        ownership_probs: Optional[np.ndarray],
+        acting_is_ll: bool,
+        max_voluntary_wild: int = 4,
+    ) -> Tuple[np.ndarray, bool, float]:
+        """Run C++ RolloutBatch + GPU lookahead / EndgameSolver -> win_probs [K]."""
+        cfg = self.cfg
+        K = len(candidate_actions)
+        W = cfg.num_worlds
+        M = K * W
+        seed = int(self._rng.integers(1, 2**62))
+
+        batch_cpp = RolloutBatch(
+            root_state=root_state,
+            candidate_actions=candidate_actions,
+            ownership_probs=ownership_probs,
+            num_worlds_per_action=W,
+            seed=seed,
+            history_window=cfg.history_window,
+            max_voluntary_wild=max_voluntary_wild,
+            num_threads=cfg.num_threads,
+        )
+
+        total_cards_rem = sum(sum(root_state.hands[q]) for q in range(4))
+        used_endgame = False
+        solved_frac = 0.0
+        endgame_outcomes: Optional[np.ndarray] = None
+
+        if cfg.use_endgame_solver and total_cards_rem <= cfg.endgame_card_threshold:
+            used_endgame = True
+            endgame_outcomes = batch_cpp.solve_endgame_all(
+                max_nodes=cfg.endgame_max_nodes,
+                max_voluntary_wild=cfg.endgame_max_vol_wild,
+            )
+            solved_frac = float((endgame_outcomes != 0).mean())
+
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+
+        # If all worlds already solved by endgame solver, skip GPU rollout completely!
+        if endgame_outcomes is not None and np.all(endgame_outcomes != 0):
+            ll_wins = (endgame_outcomes == 1).astype(np.float32)
+            root_probs = ll_wins if acting_is_ll else (1.0 - ll_wins)
+            return root_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
+
+        # Otherwise run batched GPU SeatActor rollout for `rollout_depth` plies
+        need_actions_first = cfg.rollout_depth > 0
+        obs = batch_cpp.observe(include_actions=need_actions_first, include_oracle=(cfg.rollout_depth == 0))
+
+        for ply in range(cfg.rollout_depth):
+            active = np.flatnonzero(obs["dones"] == 0)
+            if len(active) == 0:
+                break
+            actions_m = np.zeros(M, dtype=np.int32)
+            rel_seats = obs["relative_seats"][active]
+            with amp_ctx:
+                for seat in range(4):
+                    sm = rel_seats == seat
+                    if not np.any(sm):
+                        continue
+                    s_envs = active[sm]
+                    sb = slice_ragged_obs_to_device(obs, s_envs, self.device, include_groups=False)
+                    logits = self.actors[seat](
+                        sb["state_feats"],
+                        sb["history_raw"],
+                        sb["history_lens"],
+                        sb["raw_actions"],
+                        sb["hands"],
+                        sb["env_ids"],
+                        sb["action_group_counts"],
+                        prior_tau=0.0,
+                    )
+                    c_loc, _ = segmented_sample(
+                        logits, sb["env_ids"], sb["offsets"], len(s_envs), greedy=True
+                    )
+                    actions_m[s_envs] = c_loc.cpu().numpy()
+
+            is_last_ply = (ply == cfg.rollout_depth - 1)
+            obs = batch_cpp.step(
+                actions_m,
+                include_actions=not is_last_ply,
+                include_oracle=is_last_ply,
+            )
+
+        # Leaf evaluation: exact terminal / exact endgame outcome / OracleCritic
+        root_win_probs = np.zeros(M, dtype=np.float32)
+        resolved_mask = np.zeros(M, dtype=bool)
+
+        if endgame_outcomes is not None:
+            eg_ok = endgame_outcomes != 0
+            if np.any(eg_ok):
+                ll_w = (endgame_outcomes[eg_ok] == 1).astype(np.float32)
+                root_win_probs[eg_ok] = ll_w if acting_is_ll else (1.0 - ll_w)
+                resolved_mask[eg_ok] = True
+
+        done_mask = (obs["dones"] != 0) & (~resolved_mask)
+        if np.any(done_mask):
+            wt = obs["winner_teams"][done_mask]
+            ll_w = (wt == int(WinnerTeam.LANDLORD)).astype(np.float32)
+            root_win_probs[done_mask] = ll_w if acting_is_ll else (1.0 - ll_w)
+            resolved_mask[done_mask] = True
+
+        leaf_idx = np.flatnonzero(~resolved_mask)
+        if len(leaf_idx) > 0:
+            if obs["oracle_feats"].shape[0] == 0:
+                obs = batch_cpp.observe(include_actions=False, include_oracle=True)
+            with amp_ctx:
+                o_t = torch.from_numpy(obs["oracle_feats"][leaf_idx]).to(self.device, non_blocking=True)
+                h_t = torch.from_numpy(obs["history_raw"][leaf_idx]).to(self.device, non_blocking=True)
+                hl_t = torch.from_numpy(obs["history_lens"][leaf_idx]).to(self.device, non_blocking=True)
+                p_leaf = self.critic.predict_prob(o_t, h_t, hl_t).cpu().numpy()
+            leaf_is_ll = obs["relative_seats"][leaf_idx] == 0
+            same_team = leaf_is_ll == acting_is_ll
+            root_win_probs[leaf_idx] = np.where(same_team, p_leaf, 1.0 - p_leaf)
+
+        return root_win_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
+
+    @torch.no_grad()
+    def search_state(self, root_state: GameState, legal_actions: List[Action]) -> SearchResult:
+        """Select best action for a single GameState with optional Belief-Guided Search."""
+        t0 = time.perf_counter()
+        self.total_decisions += 1
+
+        if len(legal_actions) <= 1:
+            return SearchResult(0, False, False, 0.0, (time.perf_counter() - t0) * 1000.0)
+
+        p = int(root_state.current_player)
+        ll = int(root_state.landlord)
+        rel_seat = (p - ll + 4) % 4
+        acting_is_ll = (rel_seat == 0)
+
+        s_feat = encode_state_feature(root_state)
+        h_raw, h_len = encode_history_raw(root_state, self.cfg.history_window)
+
+        n = len(legal_actions)
+        raw_arr = np.zeros((n, 20), dtype=np.uint8)
+        gcnts = np.ones(n, dtype=np.int32)
+        for i, a in enumerate(legal_actions):
+            raw_arr[i, :15] = a.phys
+            raw_arr[i, 15] = a.total
+            raw_arr[i, 16] = int(a.logic.type)
+            raw_arr[i, 17] = a.logic.rank
+            raw_arr[i, 18] = a.logic.length
+            raw_arr[i, 19] = a.logic.pad
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and legal_actions[j].logic == legal_actions[i].logic:
+                j += 1
+            gcnts[i:j] = j - i
+            i = j
+
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+        sf_t = torch.from_numpy(s_feat).unsqueeze(0).to(self.device)
+        hr_t = torch.from_numpy(h_raw).unsqueeze(0).to(self.device)
+        hl_t = torch.tensor([h_len], dtype=torch.int32, device=self.device)
+        hand_t = torch.tensor([root_state.hands[p]], dtype=torch.uint8, device=self.device)
+        raw_t = torch.from_numpy(raw_arr).to(self.device)
+        env_ids_t = torch.zeros((n,), dtype=torch.int64, device=self.device)
+        gcnts_t = torch.from_numpy(gcnts).to(self.device)
+
+        with amp_ctx:
+            logits = self.actors[rel_seat](sf_t, hr_t, hl_t, raw_t, hand_t, env_ids_t, gcnts_t, prior_tau=0.0)
+            _, probs_t = segmented_log_softmax(logits, env_ids_t, 1)
+            probs = probs_t.cpu().numpy()
+
+            # Immediate winning move check (always instant)
+            hand_tot = sum(root_state.hands[p])
+            for idx, a in enumerate(legal_actions):
+                if not a.logic.is_pass() and a.total == hand_tot:
+                    return SearchResult(idx, False, False, 0.0, (time.perf_counter() - t0) * 1000.0)
+
+            order = np.argsort(-probs)
+            top1_idx = int(order[0])
+            top1_prob = float(probs[top1_idx])
+
+            # Adaptive skip when policy is overwhelmingly confident (unless in endgame with solver)
+            total_cards_rem = sum(sum(root_state.hands[q]) for q in range(4))
+            in_endgame = self.cfg.use_endgame_solver and total_cards_rem <= self.cfg.endgame_card_threshold
+            if top1_prob >= self.cfg.skip_threshold and not in_endgame:
+                return SearchResult(
+                    top1_idx, False, False, 0.0, (time.perf_counter() - t0) * 1000.0,
+                    candidates=[(top1_idx, top1_prob, top1_prob, top1_prob)],
+                )
+
+            # Pick Top-K candidates covering top_p mass (at least 2)
+            cand_indices = []
+            cum_p = 0.0
+            for idx_np in order[: self.cfg.top_k]:
+                idx = int(idx_np)
+                cand_indices.append(idx)
+                cum_p += float(probs[idx])
+                if len(cand_indices) >= 2 and cum_p >= self.cfg.top_p:
+                    break
+
+            # Query BeliefNet posterior if provided
+            own_probs_np: Optional[np.ndarray] = None
+            if self.belief_net is not None:
+                own_probs_np = (
+                    self.belief_net.predict_ownership_probs(sf_t, hr_t, hl_t)
+                    .squeeze(0)
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32, copy=False)
+                )
+
+        cand_actions = [legal_actions[idx] for idx in cand_indices]
+        search_evs, used_eg, solved_frac = self._evaluate_worlds_batched(
+            root_state, cand_actions, own_probs_np, acting_is_ll
+        )
+
+        # Combine expected win prob with mild log-prior regularization
+        scored = []
+        best_score = -1e9
+        best_idx = top1_idx
+        for k, idx in enumerate(cand_indices):
+            pr = float(probs[idx])
+            ev = float(search_evs[k])
+            comb = ev + self.cfg.prior_weight * float(np.log(max(pr, 1e-6)))
+            scored.append((idx, pr, ev, comb))
+            if comb > best_score:
+                best_score = comb
+                best_idx = idx
+        scored.sort(key=lambda x: -x[3])
+
+        ms = (time.perf_counter() - t0) * 1000.0
+        self.searched_decisions += 1
+        if used_eg:
+            self.endgame_decisions += 1
+        self.total_search_ms += ms
+
+        return SearchResult(
+            best_action_idx=best_idx,
+            used_search=True,
+            used_endgame=used_eg,
+            endgame_solved_frac=solved_frac,
+            elapsed_ms=ms,
+            candidates=scored,
+        )
+
+
+class BeliefSearchBot(BaseBot):
+    """Batched BaseBot adapter wrapping BeliefSearchEngine for DuplicateEvaluator benchmarks."""
+
+    def __init__(
+        self,
+        actors: List[SeatActor],
+        critic: OracleCritic,
+        belief_net: Optional[BeliefNet] = None,
+        cfg: Optional[BeliefSearchConfig] = None,
+        device: str | torch.device = "cuda",
+        name: str = "BeliefSearchBot",
+    ) -> None:
+        self.engine = BeliefSearchEngine(actors, critic, belief_net=belief_net, cfg=cfg, device=device)
+        self.device = self.engine.device
+        self.use_bf16 = self.engine.use_bf16
+        self.name = name
+
+    @torch.no_grad()
+    def select_actions(self, obs: Dict[str, np.ndarray], env_indices: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(env_indices), dtype=np.int32)
+        if len(env_indices) == 0:
+            return out
+
+        vec_env = obs.get("_vec_env", None)
+        rel_seats = obs["relative_seats"][env_indices]
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+
+        # Fast batched policy forward across all env_indices first; only invoke search on uncertain/endgame envs!
+        with amp_ctx:
+            for seat in range(4):
+                local_mask = rel_seats == seat
+                if not np.any(local_mask):
+                    continue
+                s_envs = env_indices[local_mask]
+                local_positions = np.flatnonzero(local_mask)
+                sb = slice_ragged_obs_to_device(obs, s_envs, self.device, include_groups=False)
+                logits = self.engine.actors[seat](
+                    sb["state_feats"],
+                    sb["history_raw"],
+                    sb["history_lens"],
+                    sb["raw_actions"],
+                    sb["hands"],
+                    sb["env_ids"],
+                    sb["action_group_counts"],
+                    prior_tau=0.0,
+                )
+                _, probs_t = segmented_log_softmax(logits, sb["env_ids"], len(s_envs))
+                probs_np = probs_t.cpu().numpy()
+                offsets_s = sb["offsets"].cpu().numpy()
+
+                # Batch BeliefNet for all envs in this seat if needed
+                own_probs_batch: Optional[np.ndarray] = None
+                need_search_local = []
+                for j, env_i_np in enumerate(s_envs):
+                    env_i = int(env_i_np)
+                    a0, a1 = int(offsets_s[j]), int(offsets_s[j + 1])
+                    p_slice = probs_np[a0:a1]
+                    top1 = int(np.argmax(p_slice))
+                    top1_p = float(p_slice[top1])
+                    out[local_positions[j]] = top1
+                    self.engine.total_decisions += 1
+
+                    if vec_env is None or (a1 - a0) <= 1:
+                        continue
+
+                    # Check immediate 1-move win
+                    st_ref = vec_env.state(env_i)
+                    hand_tot = int(obs["hands"][env_i].sum())
+                    raw_slice = obs["raw_actions"][int(obs["offsets"][env_i]) : int(obs["offsets"][env_i + 1])]
+                    win_pos = np.flatnonzero((raw_slice[:, 16] != 0) & (raw_slice[:, 15] == hand_tot))
+                    if len(win_pos) > 0:
+                        out[local_positions[j]] = int(win_pos[0])
+                        continue
+
+                    tot_rem = int(obs["hand_counts"][env_i].sum())
+                    in_eg = self.engine.cfg.use_endgame_solver and tot_rem <= self.engine.cfg.endgame_card_threshold
+                    if top1_p < self.engine.cfg.skip_threshold or in_eg:
+                        need_search_local.append((j, env_i, p_slice))
+
+                if not need_search_local:
+                    continue
+
+                if self.engine.belief_net is not None:
+                    sub_idx = torch.tensor([item[0] for item in need_search_local], dtype=torch.long, device=self.device)
+                    own_probs_batch = (
+                        self.engine.belief_net.predict_ownership_probs(
+                            sb["state_feats"][sub_idx],
+                            sb["history_raw"][sub_idx],
+                            sb["history_lens"][sub_idx],
+                        )
+                        .cpu()
+                        .numpy()
+                        .astype(np.float32, copy=False)
+                    )
+
+                max_vw = int(getattr(vec_env, "max_voluntary_wild", 4))
+                for b_pos, (j, env_i, p_slice) in enumerate(need_search_local):
+                    t0 = time.perf_counter()
+                    st_ref = vec_env.state(env_i)
+                    all_acts = st_ref.legal_actions(max_vw)
+                    order = np.argsort(-p_slice)
+                    cand_indices = []
+                    cum_p = 0.0
+                    for idx_np in order[: self.engine.cfg.top_k]:
+                        idx = int(idx_np)
+                        cand_indices.append(idx)
+                        cum_p += float(p_slice[idx])
+                        if len(cand_indices) >= 2 and cum_p >= self.engine.cfg.top_p:
+                            break
+                    cand_actions = [all_acts[idx] for idx in cand_indices]
+                    own_p = own_probs_batch[b_pos] if own_probs_batch is not None else None
+                    acting_is_ll = (seat == 0)
+                    evs, used_eg, _ = self.engine._evaluate_worlds_batched(
+                        st_ref, cand_actions, own_p, acting_is_ll, max_voluntary_wild=max_vw
+                    )
+
+                    best_score = -1e9
+                    best_idx = int(order[0])
+                    for k, idx in enumerate(cand_indices):
+                        comb = float(evs[k]) + self.engine.cfg.prior_weight * float(np.log(max(float(p_slice[idx]), 1e-6)))
+                        if comb > best_score:
+                            best_score = comb
+                            best_idx = idx
+                    out[local_positions[j]] = best_idx
+                    self.engine.searched_decisions += 1
+                    if used_eg:
+                        self.engine.endgame_decisions += 1
+                    self.engine.total_search_ms += (time.perf_counter() - t0) * 1000.0
+
+        return out

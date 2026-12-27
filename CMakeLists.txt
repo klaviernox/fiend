@@ -16,6 +16,7 @@ add_library(fiend_core STATIC
     cpp/src/game_state.cpp
     cpp/src/encoder.cpp
     cpp/src/vec_env.cpp
+    cpp/src/search.cpp
 )
 target_include_directories(fiend_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include

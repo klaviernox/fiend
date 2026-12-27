@@ -144,6 +144,7 @@ class BiddingDuplicateEvaluator:
                 seeds.extend([s, s, s, s])
 
             obs = vec_env.reset_with_seeds(seeds)
+            obs["_vec_env"] = vec_env
             active_limit = cur_deals * 4
             done_mask = np.zeros(chunk_deals * 4, dtype=bool)
             done_mask[active_limit:] = True
@@ -186,6 +187,7 @@ class BiddingDuplicateEvaluator:
                         actions[play_b_envs] = player_b.select_actions(obs, play_b_envs)
 
                 obs = vec_env.step(actions)
+                obs["_vec_env"] = vec_env
                 newly_done = (obs["dones"][:active_limit] != 0) & (~done_mask[:active_limit])
                 if np.any(newly_done):
                     for env_i_np in np.flatnonzero(newly_done):

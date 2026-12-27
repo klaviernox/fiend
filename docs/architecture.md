@@ -62,3 +62,32 @@
 1. **蒙特卡洛预热**：利用冻结一期 BCE `OracleCritic` 对每条 25 张私有手牌补全 $K=6$ 次未知 83 张牌，计算“拿底牌做地主 vs 做农民”的期望收益差，并加入二次风险厌恶项 $-\alpha b^2$（默认 $\alpha = 0.14$）生成平滑四档预热标签。
 2. **Rao-Blackwell 方差缩减与持久化无偏缓冲**：`BidRolloutBuffer` 跨 Rollout 持久化保存进行中牌局的叫分记录（消除截断短局幸存者偏差），并在进入出牌第 1 手时记录 `OracleCritic` 零和期望得分 $\hat{R}_p^{\text{oracle}}$，以 `0.5 * R_terminal + 0.5 * R_oracle_turn1` 混合回报大幅降低叫分梯度方差。
 3. **两段式大 Batch 训练**：每攒满 $\ge 2,048$ 条已结算非强制叫分样本更新一次 `BiddingNet`；前 60 轮冻结一期出牌权重专训叫分，后 140 轮以极低学习率（`actor_lr = 3e-5`）与叫分倍率权重 $M \in \{1, 2, 3\}$ 联合精调，并采用 **4 座位轮转同牌复式评测**（同策略对抗方差严格为 0）进行客观验收。
+
+---
+
+## 5. 显式对手手牌推断与推理期搜索架构
+
+为在不破坏纯不完美信息约束的前提下进一步释放已训 `SeatActor` 与全知 `OracleCritic` 的潜力，系统引入三阶段推理期增强流水线：
+
+### 5.1 `BeliefNet`（显式对手暗牌后验网络，`2.40M` 参数）
+- **输入**：与策略网络完全一致的不完美信息观测 `state_feats(802)` + `history_raw(22B × L)`（零未来/私有信息泄露）。
+- **结构**：`HistoryEncoder(128)` + 3 层 Pre-LN `ResMLP(512)`，输出双头预测：
+  - **归属分布头** `ownership_logits [B, 15, 3]`：预测每个点数 $r$ 的单张未见牌落入相对下家/对家/上家的条件概率 $q_{r,j}$，以真实对手张数 $y_{j,r}$ 加权的多项负对数似然训练；
+  - **边际张数头** `count_logits [B, 3, 15, 9]`：预测三家各点数持有 $0..8$ 张的边际分布（大小王自动屏蔽 $3..8$ 非法档位），直接聚合为单点期望张数与炸弹威胁概率 $P(y_{j,r} \ge 4)$。
+- **在线自博弈监督**：[scripts/train_belief.py](../scripts/train_belief.py) 复用 `VecEnv(include_oracle=True)` 由现役策略自博弈生成无上限样本流，从 `oracle_feats` 尾部直接提取精确对手手牌标签。
+
+### 5.2 C++20 零拒绝加权确定化与 `RolloutBatch`
+- **公开底牌确定性硬约束**：当行动方为农民时，先从公开 `bottom_cards` 与地主已出牌 `played_cards[ll]` 推导出 100% 必定仍在地主手中的下界 $\text{known\_ll}[r] = \min(\max(0, \text{bottom}[r] - \text{played}_{\text{LL}}[r]), \text{unseen}[r])$ 并先行锁入地主模拟手牌，仅对剩余真正未知牌池做采样。
+- **单遍 $O(N_{\text{unseen}})$ 零拒绝采样（`sample_belief_worlds`）**：将剩余未知牌逐张分配给仍有空位的对手 $j$，抽样权重采用剩余容量比例修正：
+  $$w_j = \max(10^{-4},\; q_{r,j}) \cdot \frac{c_j}{\text{init\_rem}_j}$$
+  严格保证 **100% 牌张守恒**、**三家精确余牌数**与**均匀先验下的精确超几何退化**，且避免对剩余张数做二次加权。
+- **批量前瞻与静态线程池（`RolloutBatch`）**：
+  - 根节点由 `SeatActor` 先验概率筛选 Top-$K$ 候选动作（累计质量达 `top_p=0.98`，且当 Top-1 概率 $\ge 0.92$ 且未进入残局时自适应跳过搜索以节省延迟）；
+  - $K$ 个候选共享同一批 $W$ 个采样世界（公共随机数 CRN 显著压低动作间胜率差方差），总并行世界数 $M = K \times W$；
+  - 进程级常驻线程池（`SearchThreadPool`，由 Python `atexit` 钩子在解释器正常关闭时释放，规避 Windows `DllMain` 死锁）并行执行世界步进、强制动作快进与特征编码；GPU 端批量执行 $D$ 步有效 `SeatActor` 贪心前瞻，叶子节点对未终局世界调用 `OracleCritic` 评估阵营胜率并按公共世界平均：
+    $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln P_\theta(a_k \mid s)$$
+  - **算力与复杂度特性**：总工作量随深度 $D$ 严格线性增长（每 ply 需一次 GPU→CPU 同步与 C++ 步进），随宽度 $W$ 在 GPU 上呈显著亚线性扩展；默认 `(K=8, W=64, D=8, EG=28)` 在 RTX 5070 Ti 上单次搜索实测仅 **~101 ms**。
+
+### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`）
+- 当四家总余牌 $\le 28$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。
+- 内置 **65,536 槽时间戳置换表**（56-bit 物理手牌哈希异或桌面元数据）、一步清空直胜剪枝、强制唯一动作零分支快进以及炸弹/长牌/少王优先着法排序，支持单步精确残局求解。

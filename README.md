@@ -14,7 +14,11 @@
   - **退火式组内变体数对数先验（Log-Multiplicity Prior）** + **归一化逻辑牌型边际熵（Normalized Logical Marginal Entropy）** + **动作预算动态分桶（Action-Budgeted Minibatching）**；
   - 80% 最新自博弈 + 20% 历史快照对手池（`HistoricalOpponentPool`）。
 - **二期单轮叫分与联合微调**：复用一期 BCE `OracleCritic` 做蒙特卡洛期望收益差预热与 **Rao-Blackwell 叫分方差缩减**，配合跨 Rollout 持久化无偏缓冲与两段式联合微调。
-- **交互式 CLI 与 AI 透视工具**：支持人类任选座位人机对战、纯 AI 观战复盘、JSON 残局导入，以及实时 **Top-5 动作概率** 与 **`OracleCritic` 地主胜率折线图**。
+- **推理期显式对手手牌推断 + Belief-Guided 搜索 + C++ 残局精确求解**：
+  - **`BeliefNet`（`2.40M` 参数）**：严格基于不完美信息观测预测三家对手各点数归属分布、边际期望张数与炸弹威胁；
+  - **C++20 零拒绝加权确定化 + 持久化线程池 `RolloutBatch`**：单遍 $O(N_{\text{unseen}})$ 采样严格保证 108 张牌守恒、三家精确手牌数与**地主未出公开底牌确定性硬约束**，并在 GPU 端批量展开 $M = K \times W$ 个平行世界做 $D$ 步策略前瞻与 `OracleCritic` 叶子估值；
+  - **C++ 残局 Alpha-Beta 精确求解器**：65,536 槽时间戳置换表 + 一步直胜剪枝，当四家总剩牌 $\le 28$ 时无缝切入精确胜负求解。
+- **交互式 CLI 与 AI 透视工具**：支持人类任选座位人机对战、纯 AI 观战复盘、JSON 残局导入、**推理期搜索开关**，以及实时 **Top-5 动作概率/搜索胜率 EV**、**`BeliefNet` 对手手牌与炸弹预警**和 **`OracleCritic` 地主胜率折线图**。
 
 ---
 
@@ -32,6 +36,10 @@ flowchart LR
     D --> F
     F -->|"Action-Budgeted Minibatch"| G["CTDE PPO Update (Normalized Logical Entropy)"]
     G --> H["HistoricalOpponentPool & Duplicate Evaluators"]
+    B --> I["BeliefNet (Opponent Hand & Bomb Posterior)"]
+    I -->|"Zero-Rejection Determinizer + Bottom-Card Hard Constraint"| J["C++ RolloutBatch (Static ThreadPool) & Endgame Alpha-Beta"]
+    C -->|"Top-K Candidates & D-Ply Lookahead"| J
+    D -->|"Leaf Team Win Prob"| J
 ```
 
 ---
@@ -60,6 +68,23 @@ flowchart LR
 | **`JointV2(Bid+Play)` vs `HeuristicBid + Phase1Play`** | 1,000 (4,000) | **260 - 523 - 217** | **52.15%** | **`+0.063`** | 64.5% / 5.1% / 13.0% / 17.4% |
 | 纯叫分消融：`JointV2Bid + Phase1Play` vs `HeuristicBid + Phase1Play` | 1,000 (4,000) | **164 - 689 - 147** | **50.85%** | **`+0.045`** | 地主占比 24.5% |
 
+### 4. 显式对手手牌推断（`BeliefNet`）与推理期搜索增强
+
+- **`BeliefNet` 在线自博弈监督训练**（`belief_v1`，200 万局内样本，耗时 176.9s，16,384 条未见验证集）：
+  - 归属交叉熵 NLL：`1.0620`（均匀基线）→ **`0.8888`**（信息增益 **`+0.1732 nats/张`**）；
+  - 对手单牌点数期望张数 MAE：`0.869` → **`0.598`**（误差下降 **31.2%**）；炸弹预警精度 **68%**（F1 = `0.335`）。
+- **推理期搜索 vs 同权重纯策略直推 `FIEND-Greedy`**（均使用 `bid_joint_v2/best_joint.pt` 相同策略权重，严格不完美信息）：
+
+| 对阵 / 消融配置 | 模式与规模 | 复式战绩 (W-D-L) | 净胜率 | Elo / 场均净分 | 单次搜索耗时 / 全步耗时 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `Belief + D=0 + EG(26)`（零前瞻消融） | random, 200 副 (400 局) | 20 - 163 - 17 | 50.75% | +5.2 Elo | 5.88 ms / 1.99 ms |
+| `Uniform + D=4 + EG(26)`（无 BeliefNet 消融） | random, 200 副 (400 局) | 20 - 164 - 16 | 51.00% | +6.9 Elo | 56.60 ms / 19.11 ms |
+| **`Belief + K=6, W=24, D=4 + EG(26)`** | random, 200 副 (400 局) | **33 - 153 - 14** | **54.75%** | **+33.1 Elo** | **53.94 ms / 18.30 ms** |
+| **`Belief + K=8, W=64, D=8 + EG(28)`（默认）** | random, 200 副 (400 局) | **31 - 155 - 14** | **54.25%** | **+29.6 Elo** | **101.14 ms / 34.72 ms** |
+| **`Belief + K=6, W=24, D=4 + EG(26)`（完整含叫分）** | standard, 150 副 (600 局) | **27 - 106 - 17** | **53.33%** | **`+0.160 分/局`** | **58.25 ms / 20.05 ms** |
+
+> 消融结果显示 `BeliefNet` 与 `D >= 4`（至少满一轮四人响应）存在显著超加性协同；同时得益于 C++ 静态线程池与 GPU 批量吞吐的亚线性扩展，将推演规模放大 **7.1×**（`K=6,W=24,D=4` → `K=8,W=64,D=8`）单次搜索耗时仅增加 **1.87×**（~101 ms）。
+
 ---
 
 ## 目录结构
@@ -75,20 +100,23 @@ fiend/
 ├── examples/
 │   └── endgame_puzzle.json     # 残局导入示例文件
 ├── cpp/
-│   ├── include/fiend/          # types.hpp, move_gen.hpp, game_state.hpp, encoder.hpp, vec_env.hpp
-│   ├── src/                    # C++20 实现源码
+│   ├── include/fiend/          # types.hpp, move_gen.hpp, game_state.hpp, encoder.hpp, vec_env.hpp, search.hpp
+│   ├── src/                    # C++20 实现源码（含零拒绝确定化、静态线程池 RolloutBatch 与残局 Alpha-Beta）
 │   ├── bindings/py_fiend.cpp   # nanobind 零拷贝 NumPy 扩展绑定
 │   └── tests/test_engine.cpp   # 8 大边界用例、200 组穷举校验与百万局 Fuzz 压测
 ├── fiend/
-│   ├── models/                 # actor.py, critic.py, bidder.py, features.py, ragged.py
+│   ├── models/                 # actor.py, critic.py, bidder.py, belief.py, features.py, ragged.py
 │   ├── rl/                     # buffer.py, ppo.py, bidding_ppo.py, league.py
+│   ├── search/                 # belief_search.py (BeliefSearchEngine / BeliefSearchBot)
 │   ├── bots/                   # heuristic_bot.py, policy_bot.py
 │   ├── eval/                   # duplicate_eval.py, bidding_eval.py
-│   └── cli/play.py             # 终端人机对战、观战复盘与 Top-5/胜率透视 CLI
+│   └── cli/play.py             # 终端人机对战、观战复盘、推理搜索与 X-Ray 透视 CLI
 ├── scripts/
 │   ├── train_play.py           # 一期纯出牌 CTDE PPO 训练脚本
-│   └── train_bid.py            # 二期叫分预热与联合微调脚本
-└── tests/                      # Python 全套单元测试（28 项 pytest）
+│   ├── train_bid.py            # 二期叫分预热与联合微调脚本
+│   ├── train_belief.py         # BeliefNet 在线自博弈监督训练脚本
+│   └── bench_search.py         # 推理期搜索与消融基准评测脚本
+└── tests/                      # Python 全套单元测试（33 项 pytest）
 ```
 
 ---
@@ -119,21 +147,21 @@ cmake --build build
 # 运行 C++ 边界用例、穷举完备性校验与 100 万局多线程 Fuzz
 .\build\test_engine.exe 1000000 16
 
-# 运行全套 Python 单元测试（28 项，覆盖引擎、CUDA 20B 展开精度、PPO 梯度与 M4/M5）
+# 运行全套 Python 单元测试（33 项，覆盖引擎、CUDA 20B 展开、PPO、M4/M5 及 Belief/搜索/残局求解）
 pytest
 ```
 
 ### 3. 人机对战与 AI 思考透视
 
 ```powershell
-# 1) 人类执 0 号位进行完整含叫分对局（开启 Top-5 概率与胜率折线图透视）
-python fiend/cli/play.py --ckpt checkpoints/bid_joint_v2/best_joint.pt --mode standard --seat 0 --xray
+# 1) 人类执 0 号位进行完整含叫分对局（启用 Belief-Guided 搜索 + 残局求解 + 全量透视）
+python fiend/cli/play.py --ckpt checkpoints/bid_joint_v2/best_joint.pt --belief-ckpt checkpoints/belief_v1/best_belief.pt --search --mode standard --seat 0 --xray --device cuda
 
-# 2) 纯 AI 4 席位观战复盘
+# 2) 纯 AI 4 席位观战复盘（纯策略直推模式）
 python fiend/cli/play.py --ckpt checkpoints/play_v1/best_vs_heuristic.pt --watch --xray
 
-# 3) 导入残局并开启透视分析（不传 --ckpt 时自动回退到内置 HeuristicBot）
-python fiend/cli/play.py --ckpt checkpoints/play_v1/best_vs_heuristic.pt --puzzle examples/endgame_puzzle.json --seat 0 --xray
+# 3) 导入残局并开启搜索与透视分析（不传 --ckpt 时自动回退到内置 HeuristicBot）
+python fiend/cli/play.py --ckpt checkpoints/bid_joint_v2/best_joint.pt --belief-ckpt checkpoints/belief_v1/best_belief.pt --search --puzzle examples/endgame_puzzle.json --seat 0 --xray --device cuda
 ```
 
 ### 4. 模型训练与监控
@@ -148,6 +176,16 @@ python scripts/train_play.py `
 python scripts/train_bid.py `
   --run-name bid_joint_v2 --play-ckpt checkpoints/play_v1/best_vs_heuristic.pt `
   --num-envs 512 --num-threads 14 --freeze-play-updates 60 --total-updates 200
+
+# 三期：训练显式对手手牌推断网络 BeliefNet（200 万样本约 3 分钟）
+python scripts/train_belief.py `
+  --run-name belief_v1 --play-ckpt checkpoints/bid_joint_v2/best_joint.pt `
+  --mode standard --num-envs 512 --num-threads 14 --total-steps 2000000
+
+# 推理期搜索 vs 同权重纯策略复式评测（默认 K=8, W=64, D=8, EG=28）
+python scripts/bench_search.py `
+  --play-ckpt checkpoints/bid_joint_v2/best_joint.pt `
+  --belief-ckpt checkpoints/belief_v1/best_belief.pt --mode standard --num-deals 150
 
 # 启动 TensorBoard 查看训练与评测曲线
 tensorboard --logdir runs

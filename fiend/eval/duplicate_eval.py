@@ -129,6 +129,7 @@ class DuplicateEvaluator:
                 seeds.append(s)
 
             obs = vec_env.reset_with_seeds(seeds)
+            obs["_vec_env"] = vec_env
             total_forced_steps += int(obs["forced_steps"][: cur_deals * 2].sum())
 
             active_limit = cur_deals * 2
@@ -155,6 +156,7 @@ class DuplicateEvaluator:
 
                 total_dec_steps += len(active_envs)
                 obs = vec_env.step(actions)
+                obs["_vec_env"] = vec_env
                 total_forced_steps += int(obs["forced_steps"][active_envs].sum())
 
                 newly_done = (obs["dones"][:active_limit] != 0) & (~done_mask[:active_limit])
