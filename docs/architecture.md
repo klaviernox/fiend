@@ -1,6 +1,24 @@
 # FIEND 系统架构与算法设计文档
 
-本文档汇总 FIEND 的核心数据结构、特征编码协议、网络结构与两阶段强化学习训练机制。完整游戏规则请参见 [rules.md](rules.md)。
+本文档汇总 FIEND 的核心数据结构、特征编码协议、网络结构、两阶段强化学习训练机制以及推理期搜索架构。完整游戏规则请参见 [rules.md](rules.md)，评测数据参见 [benchmarks.md](benchmarks.md)。
+
+```mermaid
+flowchart LR
+    A["C++20 VecEnv (Thread Pool, Forced-Move Auto-Advance)"] -->|"state 802d + oracle 1126d + bid 136d + 22B hist + 20B raw_actions"| B["GPU BF16 Feature Unpacker"]
+    B --> C["4x SeatActor (Split-Encoder + Log-Multiplicity Prior)"]
+    B --> D["OracleCritic (Team Win Prob BCE)"]
+    B --> E["BiddingNet (Masked 0/1/2/3 Policy + Return Value)"]
+    C -->|"Gumbel-Max Ragged Sample"| A
+    E -->|"Bid Action"| A
+    C --> F["20B Compact Ragged Buffer (Prob-Space GAE)"]
+    D --> F
+    F -->|"Action-Budgeted Minibatch"| G["CTDE PPO Update (Normalized Logical Entropy)"]
+    G --> H["HistoricalOpponentPool & Duplicate Evaluators"]
+    B --> I["BeliefNet (Opponent Hand & Bomb Posterior)"]
+    I -->|"Zero-Rejection Determinizer + Bottom-Card Hard Constraint"| J["C++ RolloutBatch (Static ThreadPool) & Endgame Alpha-Beta"]
+    C -->|"Top-K Candidates & D-Ply Lookahead"| J
+    D -->|"Leaf Team Win Prob"| J
+```
 
 ---
 
