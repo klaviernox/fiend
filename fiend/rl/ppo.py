@@ -1,0 +1,651 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fiend import BiddingMode, VecEnv, WinnerTeam
+from fiend.bots.policy_bot import NeuralPolicyBot, slice_ragged_obs_to_device
+from fiend.models.actor import SeatActor
+from fiend.models.critic import OracleCritic
+from fiend.rl.buffer import SeatRolloutBuffer
+from fiend.rl.league import HistoricalOpponentPool
+from fiend.rl.ragged import (
+    normalized_logical_marginal_entropy,
+    segmented_log_softmax,
+    segmented_sample,
+)
+
+
+SEAT_NAMES = ("seat0_LL", "seat1_Down", "seat2_Across", "seat3_Up")
+
+
+@dataclass
+class PPOConfig:
+    # Environment
+    num_envs: int = 256
+    num_threads: int = 14
+    history_window: int = 24
+    max_voluntary_wild: int = 4
+    seed: int = 42
+
+    # Rollout & Minibatching
+    steps_per_seat: int = 8192
+    actor_epochs: int = 3
+    critic_epochs: int = 3
+    max_steps_per_minibatch: int = 512
+    max_actions_per_minibatch: int = 65536
+    critic_batch_size: int = 512
+
+    # PPO Hyperparameters
+    actor_lr: float = 3e-4
+    critic_lr: float = 5e-4
+    actor_lr_end: Optional[float] = None
+    critic_lr_end: Optional[float] = None
+    weight_decay: float = 1e-4
+    clip_eps: float = 0.2
+    ent_coef: float = 0.015
+    ent_coef_end: Optional[float] = None
+    schedule_total_updates: int = 0
+    schedule_decay_start_frac: float = 0.35
+    gae_lambda: float = 0.95
+    max_grad_norm: float = 1.0
+
+    # Log-Multiplicity Prior annealing (tau: 1.0 -> 0.0)
+    prior_tau_start: float = 1.0
+    prior_tau_end: float = 0.0
+    prior_tau_anneal_steps: int = 2_000_000
+
+    # Historical Opponent Pool (80% latest self-play / 20% frozen snapshot)
+    selfplay_ratio: float = 0.80
+    pool_max_size: int = 20
+    pool_add_interval_updates: int = 10
+
+    # Architecture
+    hist_dim: int = 128
+    backbone_dim: int = 512
+    embed_dim: int = 256
+    num_res_blocks: int = 3
+
+    # System
+    device: str = "cuda"
+    use_bf16: bool = True
+    checkpoint_dir: str = "checkpoints/play_v1"
+    log_dir: str = "runs/play_v1"
+
+
+class CTDEPPOTrainer:
+    """Four-seat asymmetric Split-Encoder CTDE PPO trainer with BCE OracleCritic."""
+
+    def __init__(self, cfg: PPOConfig) -> None:
+        self.cfg = cfg
+        self.device = torch.device(cfg.device if (cfg.device != "cuda" or torch.cuda.is_available()) else "cpu")
+        self.use_bf16 = cfg.use_bf16 and (self.device.type == "cuda")
+        self.rng = np.random.default_rng(cfg.seed)
+
+        # 4 independent SeatActors + 1 shared OracleCritic
+        self.actors: List[SeatActor] = [
+            SeatActor(
+                hist_dim=cfg.hist_dim,
+                backbone_dim=cfg.backbone_dim,
+                embed_dim=cfg.embed_dim,
+                num_res_blocks=cfg.num_res_blocks,
+            ).to(self.device)
+            for _ in range(4)
+        ]
+        self.frozen_actors: List[SeatActor] = [
+            SeatActor(
+                hist_dim=cfg.hist_dim,
+                backbone_dim=cfg.backbone_dim,
+                embed_dim=cfg.embed_dim,
+                num_res_blocks=cfg.num_res_blocks,
+            ).to(self.device)
+            for _ in range(4)
+        ]
+        for fa in self.frozen_actors:
+            fa.eval()
+            for p in fa.parameters():
+                p.requires_grad_(False)
+
+        self.critic = OracleCritic(
+            hist_dim=cfg.hist_dim,
+            backbone_dim=cfg.backbone_dim,
+            num_res_blocks=cfg.num_res_blocks,
+        ).to(self.device)
+
+        self.actor_opts = [
+            torch.optim.AdamW(a.parameters(), lr=cfg.actor_lr, eps=1e-5, weight_decay=cfg.weight_decay)
+            for a in self.actors
+        ]
+        self.critic_opt = torch.optim.AdamW(
+            self.critic.parameters(), lr=cfg.critic_lr, eps=1e-5, weight_decay=cfg.weight_decay
+        )
+
+        # Environment & buffers
+        self.vec_env = VecEnv(
+            num_envs=cfg.num_envs,
+            num_threads=cfg.num_threads,
+            seed=cfg.seed,
+            mode=BiddingMode.RANDOM,
+            history_window=cfg.history_window,
+            max_voluntary_wild=cfg.max_voluntary_wild,
+            auto_advance_forced=True,
+            auto_reset=True,
+            include_oracle=True,
+        )
+        self.buffers = [
+            SeatRolloutBuffer(seat_id=k, num_envs=cfg.num_envs, history_window=cfg.history_window)
+            for k in range(4)
+        ]
+        self.pool = HistoricalOpponentPool(
+            max_size=cfg.pool_max_size,
+            checkpoint_dir=cfg.checkpoint_dir,
+            seed=cfg.seed + 999,
+        )
+
+        # Match mode per env: 0 = pure self-play, 1 = Latest LL vs Frozen Peasants, 2 = Frozen LL vs Latest Peasants
+        self.env_match_mode = np.zeros(cfg.num_envs, dtype=np.int8)
+        self.total_decision_steps = 0
+        self.total_raw_steps = 0
+        self.update_count = 0
+        self.active_prior_tau = self.current_prior_tau()
+
+        self.obs = self.vec_env.reset()
+
+    def current_prior_tau(self) -> float:
+        if self.cfg.prior_tau_anneal_steps <= 0:
+            return self.cfg.prior_tau_end
+        frac = min(1.0, self.total_decision_steps / float(self.cfg.prior_tau_anneal_steps))
+        return self.cfg.prior_tau_start + frac * (self.cfg.prior_tau_end - self.cfg.prior_tau_start)
+
+    def _schedule_progress(self) -> float:
+        """Cosine annealing factor in [0, 1] after `schedule_decay_start_frac` of `schedule_total_updates`."""
+        tot = self.cfg.schedule_total_updates
+        if tot <= 0:
+            return 0.0
+        frac = min(1.0, max(0.0, self.update_count / float(tot)))
+        start = min(0.99, max(0.0, self.cfg.schedule_decay_start_frac))
+        if frac <= start:
+            return 0.0
+        sub = (frac - start) / (1.0 - start)
+        return 0.5 * (1.0 - float(np.cos(np.pi * sub)))
+
+    def current_lrs_and_ent_coef(self) -> Tuple[float, float, float]:
+        prog = self._schedule_progress()
+        a_end = self.cfg.actor_lr if self.cfg.actor_lr_end is None else self.cfg.actor_lr_end
+        c_end = self.cfg.critic_lr if self.cfg.critic_lr_end is None else self.cfg.critic_lr_end
+        e_end = self.cfg.ent_coef if self.cfg.ent_coef_end is None else self.cfg.ent_coef_end
+        cur_a_lr = self.cfg.actor_lr + prog * (a_end - self.cfg.actor_lr)
+        cur_c_lr = self.cfg.critic_lr + prog * (c_end - self.cfg.critic_lr)
+        cur_ent = self.cfg.ent_coef + prog * (e_end - self.cfg.ent_coef)
+        return cur_a_lr, cur_c_lr, cur_ent
+
+    def _assign_rollout_match_modes(self) -> Tuple[Optional[int], float]:
+        """Assign 80% pure self-play / 20% frozen historical snapshot across envs for this rollout."""
+        if len(self.pool) == 0 or self.cfg.selfplay_ratio >= 1.0:
+            self.env_match_mode.fill(0)
+            return None, 0.0
+
+        sampled = self.pool.sample_into(self.frozen_actors)
+        if sampled is None:
+            self.env_match_mode.fill(0)
+            return None, 0.0
+        snap_step, snap_tau = sampled
+        n_selfplay = int(round(self.cfg.num_envs * self.cfg.selfplay_ratio))
+        n_pool = self.cfg.num_envs - n_selfplay
+        self.env_match_mode[:n_selfplay] = 0
+        if n_pool > 0:
+            # Split pool envs evenly between Latest=LL (mode 1) and Latest=Peasants (mode 2)
+            half = n_pool // 2
+            self.env_match_mode[n_selfplay : n_selfplay + half] = 1
+            self.env_match_mode[n_selfplay + half :] = 2
+        return snap_step, snap_tau
+
+    def _is_env_seat_trainable(self, match_modes: np.ndarray, rel_seats: np.ndarray) -> np.ndarray:
+        """True if the acting seat in each env is controlled by the latest (trainable) policy."""
+        is_ll = rel_seats == 0
+        return (
+            (match_modes == 0)
+            | ((match_modes == 1) & is_ll)
+            | ((match_modes == 2) & (~is_ll))
+        )
+
+    @torch.no_grad()
+    def collect_rollout(self) -> Tuple[float, Dict[str, float]]:
+        """Collect transitions until every seat has >= steps_per_seat trainable steps."""
+        t0 = time.perf_counter()
+        prior_tau = self.current_prior_tau()
+        self.active_prior_tau = prior_tau
+        pool_snap_step, pool_snap_tau = self._assign_rollout_match_modes()
+
+        for buf in self.buffers:
+            buf.reset()
+        for a in self.actors:
+            a.eval()
+        self.critic.eval()
+
+        B = self.cfg.num_envs
+        rollout_dec_steps = 0
+        rollout_forced_steps = 0
+        ep_finished = 0
+        ep_ll_wins = 0
+        max_acts_seen = 0
+
+        # Wildcard diagnostics for W >= 2 free-play trainable turns
+        w2_free_count = 0
+        w2_free_ent_sum_gpu = torch.zeros((), dtype=torch.float32, device=self.device)
+        w2_free_vol_burn = 0
+        open_w2_count = 0
+        open_w2_wild_used = 0
+
+        # Preallocate step-level GPU output buffers to avoid 9 intra-step CUDA stream syncs
+        chosen_gpu = torch.zeros((B,), dtype=torch.int32, device=self.device)
+        logp_gpu = torch.zeros((B,), dtype=torch.float32, device=self.device)
+
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+
+        while min(len(b) for b in self.buffers) < self.cfg.steps_per_seat:
+            obs = self.obs
+            rel_seats = obs["relative_seats"]
+            trainable_mask = self._is_env_seat_trainable(self.env_match_mode, rel_seats)
+            is_selfplay_env = self.env_match_mode == 0
+
+            # Track max actions in any env
+            env_act_counts = np.diff(obs["offsets"])
+            cur_max = int(env_act_counts.max()) if len(env_act_counts) > 0 else 0
+            if cur_max > max_acts_seen:
+                max_acts_seen = cur_max
+
+            seat_tr_records: List[Tuple[int, np.ndarray, np.ndarray]] = []
+
+            # Queue Critic + all 4 Trainable Actors + all 4 Frozen Actors asynchronously onto GPU stream
+            with amp_ctx:
+                oracle_t = torch.from_numpy(obs["oracle_feats"]).to(self.device, non_blocking=True)
+                hist_t = torch.from_numpy(obs["history_raw"]).to(self.device, non_blocking=True)
+                hlen_t = torch.from_numpy(obs["history_lens"]).to(self.device, non_blocking=True)
+                p_hat_gpu = self.critic.predict_prob(oracle_t, hist_t, hlen_t)
+
+                for seat in range(4):
+                    seat_mask = rel_seats == seat
+
+                    # Trainable envs for this seat
+                    tr_envs = np.flatnonzero(seat_mask & trainable_mask)
+                    if len(tr_envs) > 0:
+                        hands_tr = obs["hands"][tr_envs]
+                        w_cnt_tr = hands_tr[:, 13].astype(np.int32) + hands_tr[:, 14].astype(np.int32)
+                        is_free_tr = obs["last_moves"][tr_envs, 0] == 0
+                        w2_free_mask = (w_cnt_tr >= 2) & is_free_tr
+                        need_groups = bool(np.any(w2_free_mask))
+
+                        batch = slice_ragged_obs_to_device(obs, tr_envs, self.device, include_groups=need_groups)
+                        eff_logits = self.actors[seat](
+                            batch["state_feats"],
+                            batch["history_raw"],
+                            batch["history_lens"],
+                            batch["raw_actions"],
+                            batch["hands"],
+                            batch["env_ids"],
+                            batch["action_group_counts"],
+                            prior_tau=prior_tau,
+                        )
+                        lp_all_acts, probs_all_acts = segmented_log_softmax(eff_logits, batch["env_ids"], len(tr_envs))
+                        c_loc, c_glob = segmented_sample(
+                            eff_logits, batch["env_ids"], batch["offsets"], len(tr_envs), greedy=False
+                        )
+                        c_lp = lp_all_acts[c_glob]
+
+                        tr_envs_t = torch.from_numpy(tr_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                        chosen_gpu[tr_envs_t] = c_loc
+                        logp_gpu[tr_envs_t] = c_lp
+
+                        w2_local_idx = np.flatnonzero(w2_free_mask) if need_groups else np.empty((0,), dtype=np.int64)
+                        if need_groups:
+                            norm_ent_t = normalized_logical_marginal_entropy(
+                                probs_all_acts,
+                                batch["logic_group_ids"],
+                                batch["group_env_ids"],
+                                batch["num_logic_groups"],
+                            )
+                            w2_loc_t = torch.from_numpy(w2_local_idx).to(self.device, dtype=torch.long, non_blocking=True)
+                            w2_free_ent_sum_gpu += norm_ent_t[w2_loc_t].sum()
+
+                        seat_tr_records.append((seat, tr_envs, w2_local_idx))
+
+                    # Frozen opponent envs for this seat (evaluated at snapshot's own calibrated prior_tau!)
+                    fr_envs = np.flatnonzero(seat_mask & (~trainable_mask))
+                    if len(fr_envs) > 0:
+                        batch = slice_ragged_obs_to_device(obs, fr_envs, self.device, include_groups=False)
+                        c_loc, _ = self.frozen_actors[seat].act(
+                            batch["state_feats"],
+                            batch["history_raw"],
+                            batch["history_lens"],
+                            batch["raw_actions"],
+                            batch["hands"],
+                            batch["env_ids"],
+                            batch["offsets"],
+                            batch["action_group_counts"],
+                            prior_tau=pool_snap_tau,
+                            greedy=False,
+                        )
+                        fr_envs_t = torch.from_numpy(fr_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                        chosen_gpu[fr_envs_t] = c_loc
+
+            # Single CPU-GPU synchronization barrier per step for all 9 model forward passes
+            chosen_all = chosen_gpu.cpu().numpy()
+            logp_all = logp_gpu.cpu().numpy()
+            p_hat_all = p_hat_gpu.cpu().numpy()
+
+            offsets_all = obs["offsets"]
+            raw_acts_all = obs["raw_actions"]
+            hlens_all = obs["history_lens"]
+            for seat, tr_envs, w2_local_idx in seat_tr_records:
+                c_loc_np = chosen_all[tr_envs]
+                c_lp_np = logp_all[tr_envs]
+                self.buffers[seat].add_batch(
+                    obs=obs,
+                    env_indices=tr_envs,
+                    chosen_local=c_loc_np,
+                    old_log_probs=c_lp_np,
+                    value_probs=p_hat_all[tr_envs],
+                    is_selfplay=is_selfplay_env[tr_envs],
+                )
+                if len(w2_local_idx) > 0:
+                    w2_free_count += len(w2_local_idx)
+                    for loc_j in w2_local_idx:
+                        env_i = int(tr_envs[loc_j])
+                        act_row = raw_acts_all[int(offsets_all[env_i]) + int(c_loc_np[loc_j])]
+                        if act_row[19] > 0:
+                            w2_free_vol_burn += 1
+                        if hlens_all[env_i] == 0:
+                            open_w2_count += 1
+                            if (int(act_row[13]) + int(act_row[14])) > 0:
+                                open_w2_wild_used += 1
+
+            # 3. Step C++ VecEnv
+            next_obs = self.vec_env.step(chosen_all)
+            rollout_dec_steps += B
+            rollout_forced_steps += int(next_obs["forced_steps"].sum())
+
+            # 4. Finalize any completed episodes across all 4 seat buffers
+            done_envs = np.flatnonzero(next_obs["dones"] != 0)
+            for env_i_np in done_envs:
+                env_i = int(env_i_np)
+                wt = int(next_obs["terminal_winner_teams"][env_i])
+                bid = int(next_obs["terminal_bids"][env_i])
+                for seat in range(4):
+                    self.buffers[seat].finish_episode(env_i, wt, bid_multiplier=bid)
+                if self.env_match_mode[env_i] == 0:
+                    ep_finished += 1
+                    if wt == int(WinnerTeam.LANDLORD):
+                        ep_ll_wins += 1
+
+            self.obs = next_obs
+
+        # Bootstrap unfinished episodes at rollout boundary using Critic on live self.obs
+        with amp_ctx:
+            oracle_t = torch.from_numpy(self.obs["oracle_feats"]).to(self.device, non_blocking=True)
+            hist_t = torch.from_numpy(self.obs["history_raw"]).to(self.device, non_blocking=True)
+            hlen_t = torch.from_numpy(self.obs["history_lens"]).to(self.device, non_blocking=True)
+            boot_p_next = self.critic.predict_prob(oracle_t, hist_t, hlen_t).cpu().numpy()
+
+        next_rel_seats = self.obs["relative_seats"]
+        for seat in range(4):
+            self.buffers[seat].finalize(boot_p_next, next_rel_seats, gae_lambda=self.cfg.gae_lambda)
+
+        rollout_sec = time.perf_counter() - t0
+        self.total_decision_steps += rollout_dec_steps
+        self.total_raw_steps += rollout_dec_steps + rollout_forced_steps
+
+        metrics: Dict[str, float] = {
+            "perf/rollout_sec": rollout_sec,
+            "perf/decision_sps": rollout_dec_steps / max(rollout_sec, 1e-6),
+            "perf/total_sps": (rollout_dec_steps + rollout_forced_steps) / max(rollout_sec, 1e-6),
+            "perf/forced_skip_ratio": rollout_forced_steps / max(1, rollout_dec_steps + rollout_forced_steps),
+            "train/prior_tau": prior_tau,
+            "train/pool_size": float(len(self.pool)),
+            "train/pool_snap_step": float(pool_snap_step) if pool_snap_step is not None else -1.0,
+            "diag/max_actions_seen": float(max_acts_seen),
+        }
+        if ep_finished > 0:
+            metrics["train/selfplay_landlord_win_rate"] = ep_ll_wins / ep_finished
+            metrics["train/selfplay_episodes_finished"] = float(ep_finished)
+        if w2_free_count > 0:
+            metrics["diag/w_ge2_free_norm_logic_entropy"] = float(w2_free_ent_sum_gpu.item()) / w2_free_count
+            metrics["diag/w_ge2_free_voluntary_burn_rate"] = w2_free_vol_burn / w2_free_count
+        if pool_snap_step is not None:
+            metrics["train/pool_snap_tau"] = pool_snap_tau
+        if open_w2_count > 0:
+            metrics["diag/opening_w_ge2_wild_used_rate"] = open_w2_wild_used / open_w2_count
+
+        return prior_tau, metrics
+
+    def update(self, prior_tau: float) -> Dict[str, float]:
+        """Run PPO updates on all 4 SeatActors (Action-Budgeted) and BCE update on OracleCritic."""
+        t0 = time.perf_counter()
+        metrics: Dict[str, float] = {}
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+
+        cur_actor_lr, cur_critic_lr, cur_ent_coef = self.current_lrs_and_ent_coef()
+        for opt in self.actor_opts:
+            for pg in opt.param_groups:
+                pg["lr"] = cur_actor_lr
+        for pg in self.critic_opt.param_groups:
+            pg["lr"] = cur_critic_lr
+        metrics["train/actor_lr"] = cur_actor_lr
+        metrics["train/critic_lr"] = cur_critic_lr
+        metrics["train/ent_coef"] = cur_ent_coef
+
+        # 1. Update each of the 4 SeatActors independently
+        for seat in range(4):
+            buf = self.buffers[seat]
+            if len(buf) == 0:
+                continue
+
+            actor = self.actors[seat]
+            opt = self.actor_opts[seat]
+            actor.train()
+
+            # Global per-seat advantage normalization (prevents 0-std on 1-step huge-action minibatches!)
+            w_adv = buf.advantages * buf.bid_weights
+            adv_mean = float(w_adv.mean())
+            adv_std = float(w_adv.std()) + 1e-8
+            buf.advantages = ((w_adv - adv_mean) / adv_std).astype(np.float32)
+
+            pi_loss_sum = 0.0
+            ent_sum = 0.0
+            kl_sum = 0.0
+            clip_sum = 0.0
+            gnorm_sum = 0.0
+            n_batches = 0
+
+            for _epoch in range(self.cfg.actor_epochs):
+                for mb in buf.iter_action_budgeted_minibatches(
+                    max_steps=self.cfg.max_steps_per_minibatch,
+                    max_actions=self.cfg.max_actions_per_minibatch,
+                    rng=self.rng,
+                    device=self.device,
+                ):
+                    opt.zero_grad(set_to_none=True)
+                    with amp_ctx:
+                        new_lp, norm_ent = actor.evaluate_actions(
+                            state_feats=mb.state_feats,
+                            history_raw=mb.history_raw,
+                            history_lens=mb.history_lens,
+                            raw_actions=mb.raw_actions,
+                            hands=mb.hands,
+                            env_ids=mb.env_ids,
+                            offsets=mb.offsets,
+                            chosen_local=mb.chosen_actions,
+                            logic_group_ids=mb.logic_group_ids,
+                            action_group_counts=mb.action_group_counts,
+                            group_env_ids=mb.group_env_ids,
+                            num_logic_groups=mb.num_logic_groups,
+                            prior_tau=prior_tau,
+                        )
+
+                    log_ratio = (new_lp - mb.old_log_probs).clamp(-20.0, 20.0)
+                    ratio = torch.exp(log_ratio)
+                    adv = mb.advantages
+
+                    surr1 = ratio * adv
+                    surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    entropy_loss = norm_ent.mean()
+                    loss = policy_loss - cur_ent_coef * entropy_loss
+
+                    loss.backward()
+                    gnorm = float(nn.utils.clip_grad_norm_(actor.parameters(), self.cfg.max_grad_norm))
+                    opt.step()
+
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                        clip_frac = ((ratio - 1.0).abs() > self.cfg.clip_eps).to(torch.float32).mean()
+
+                    pi_loss_sum += float(policy_loss.item())
+                    ent_sum += float(entropy_loss.item())
+                    kl_sum += float(approx_kl.item())
+                    clip_sum += float(clip_frac.item())
+                    gnorm_sum += gnorm
+                    n_batches += 1
+
+            if n_batches > 0:
+                tag = SEAT_NAMES[seat]
+                metrics[f"{tag}/policy_loss"] = pi_loss_sum / n_batches
+                metrics[f"{tag}/norm_logic_entropy"] = ent_sum / n_batches
+                metrics[f"{tag}/approx_kl"] = kl_sum / n_batches
+                metrics[f"{tag}/clip_frac"] = clip_sum / n_batches
+                metrics[f"{tag}/grad_norm"] = gnorm_sum / n_batches
+                metrics[f"{tag}/minibatches"] = float(n_batches / self.cfg.actor_epochs)
+
+        # 2. Update shared BCE OracleCritic on pure self-play samples across all 4 seats
+        oracle_list, hist_list, hlen_list, ptgt_list, pold_list = [], [], [], [], []
+        for seat in range(4):
+            buf = self.buffers[seat]
+            if len(buf) == 0:
+                continue
+            sp_mask = buf.is_selfplay
+            if not np.any(sp_mask):
+                sp_mask = np.ones(len(buf), dtype=bool)
+            oracle_list.append(buf.oracle_feats[sp_mask])
+            hist_list.append(buf.history_raw[sp_mask])
+            hlen_list.append(buf.history_lens[sp_mask])
+            ptgt_list.append(buf.p_targets[sp_mask])
+            pold_list.append(buf.value_probs[sp_mask])
+
+        if oracle_list:
+            all_oracle = np.concatenate(oracle_list, axis=0)
+            all_hist = np.concatenate(hist_list, axis=0)
+            all_hlen = np.concatenate(hlen_list, axis=0)
+            all_ptgt = np.concatenate(ptgt_list, axis=0)
+            all_pold = np.concatenate(pold_list, axis=0)
+
+            # Explained variance before critic update
+            var_y = float(np.var(all_ptgt))
+            ev = 1.0 - float(np.var(all_ptgt - all_pold)) / (var_y + 1e-8)
+            brier = float(np.mean((all_ptgt - all_pold) ** 2))
+
+            self.critic.train()
+            n_c = len(all_ptgt)
+            bce_sum = 0.0
+            c_gnorm_sum = 0.0
+            c_batches = 0
+
+            for _epoch in range(self.cfg.critic_epochs):
+                perm = self.rng.permutation(n_c)
+                for start in range(0, n_c, self.cfg.critic_batch_size):
+                    idx = perm[start : start + self.cfg.critic_batch_size]
+                    self.critic_opt.zero_grad(set_to_none=True)
+                    o_t = torch.from_numpy(all_oracle[idx]).to(self.device, non_blocking=True)
+                    h_t = torch.from_numpy(all_hist[idx]).to(self.device, non_blocking=True)
+                    hl_t = torch.from_numpy(all_hlen[idx]).to(self.device, non_blocking=True)
+                    y_t = torch.from_numpy(all_ptgt[idx]).to(self.device, non_blocking=True)
+
+                    with amp_ctx:
+                        logits_p = self.critic(o_t, h_t, hl_t)
+                    loss_c = F.binary_cross_entropy_with_logits(logits_p.float(), y_t)
+                    loss_c.backward()
+                    cg = float(nn.utils.clip_grad_norm_(self.critic.parameters(), self.cfg.max_grad_norm))
+                    self.critic_opt.step()
+
+                    bce_sum += float(loss_c.item())
+                    c_gnorm_sum += cg
+                    c_batches += 1
+
+            metrics["critic/bce_loss"] = bce_sum / max(1, c_batches)
+            metrics["critic/explained_variance"] = ev
+            metrics["critic/brier_score"] = brier
+            metrics["critic/grad_norm"] = c_gnorm_sum / max(1, c_batches)
+
+        self.update_count += 1
+        self.active_prior_tau = prior_tau
+        if self.update_count % self.cfg.pool_add_interval_updates == 0:
+            self.pool.add_snapshot(
+                step=self.total_decision_steps,
+                actors=self.actors,
+                prior_tau=prior_tau,
+                critic_state_dict=self.critic.state_dict(),
+                save_to_disk=True,
+            )
+
+        metrics["perf/update_sec"] = time.perf_counter() - t0
+        return metrics
+
+    def make_eval_bot(
+        self,
+        greedy: bool = True,
+        prior_tau: Optional[float] = None,
+        name: str = "RLPolicy",
+    ) -> NeuralPolicyBot:
+        eff_tau = self.active_prior_tau if prior_tau is None else float(prior_tau)
+        return NeuralPolicyBot(
+            actors=self.actors,
+            device=self.device,
+            greedy=greedy,
+            prior_tau=eff_tau,
+            use_bf16=self.use_bf16,
+            name=name,
+        )
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "update_count": self.update_count,
+                "total_decision_steps": self.total_decision_steps,
+                "total_raw_steps": self.total_raw_steps,
+                "active_prior_tau": self.active_prior_tau,
+                "actors": [a.state_dict() for a in self.actors],
+                "critic": self.critic.state_dict(),
+                "actor_opts": [o.state_dict() for o in self.actor_opts],
+                "critic_opt": self.critic_opt.state_dict(),
+            },
+            p,
+        )
+
+    def load_checkpoint(
+        self,
+        path: str | Path,
+        load_optimizers: bool = True,
+        reload_pool: bool = True,
+    ) -> None:
+        payload = torch.load(path, map_location=self.device, weights_only=True)
+        for a, sd in zip(self.actors, payload["actors"]):
+            a.load_state_dict(sd)
+        self.critic.load_state_dict(payload["critic"])
+        if load_optimizers and "actor_opts" in payload:
+            for o, sd in zip(self.actor_opts, payload["actor_opts"]):
+                o.load_state_dict(sd)
+            self.critic_opt.load_state_dict(payload["critic_opt"])
+        self.update_count = int(payload.get("update_count", 0))
+        self.total_decision_steps = int(payload.get("total_decision_steps", 0))
+        self.total_raw_steps = int(payload.get("total_raw_steps", 0))
+        self.active_prior_tau = float(payload.get("active_prior_tau", self.current_prior_tau()))
+        if reload_pool:
+            self.pool.reload_from_dir(max_step=self.total_decision_steps)

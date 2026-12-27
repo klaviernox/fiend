@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fiend"
+version = "0.1.0"
+description = "FIEND: Fast Inference Engine for Ningbo Doudizhu — High-performance C++20 engine & asymmetric CTDE PPO reinforcement learning AI"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.4",
+    "nanobind>=2.0",
+    "tensorboard>=2.16",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+fiend-play = "fiend.cli.play:main"
+
+[tool.setuptools.packages.find]
+include = ["fiend*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

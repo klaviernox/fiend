@@ -1,0 +1,31 @@
+# Build outputs & compiled extensions
+build/
+dist/
+*.egg-info/
+*.pyd
+*.so
+*.dll
+*.exe
+*.obj
+*.o
+*.a
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Training artifacts & TensorBoard logs
+checkpoints/
+runs/
+*.pt
+*.pth
+*.tfevents.*
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

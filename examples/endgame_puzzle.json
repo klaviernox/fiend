@@ -1,0 +1,12 @@
+{
+  "hands": [
+    "6x2 7x2 8x2 2x2 SJ BJ",
+    "Ax2 Kx2 9x3 5x2",
+    "Qx3 Jx2 10x2 4x2",
+    "8x3 7 6 3x2"
+  ],
+  "bottom_cards": "3 4 5 6 7 8 9 10",
+  "landlord": 0,
+  "current_player": 0,
+  "bid": 2
+}

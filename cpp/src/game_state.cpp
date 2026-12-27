@@ -1,0 +1,287 @@
+#include "fiend/game_state.hpp"
+
+#include <algorithm>
+#include <array>
+
+namespace fiend {
+
+void GameState::reset(uint64_t seed, BiddingMode mode, int first_bidder_override) {
+    internal_rng_.reseed(seed);
+    reset_with_rng(internal_rng_, mode, first_bidder_override);
+}
+
+void GameState::reset_with_rng(Rng& rng, BiddingMode mode, int first_bidder_override) {
+    redeal_count = 0;
+    if (&rng != &internal_rng_) {
+        internal_rng_.reseed(rng.next_u64());
+    }
+    bidding_mode = mode;
+    deal_cards(rng, first_bidder_override);
+}
+
+void GameState::setup_custom_playing(
+    const std::array<CardCount, NUM_PLAYERS>& custom_hands,
+    const CardCount& custom_bottom,
+    int landlord_idx,
+    int current_player_idx,
+    const Move& desktop_last_move,
+    int desktop_last_player,
+    int desktop_pass_count,
+    int bid_val) {
+    phase = Phase::PLAYING;
+    bidding_mode = BiddingMode::RANDOM;
+    hands = custom_hands;
+    bottom_cards = custom_bottom;
+    highest_bid = static_cast<int8_t>(std::clamp(bid_val, 1, 3));
+    landlord = static_cast<int8_t>(landlord_idx);
+    highest_bidder = landlord;
+    first_bidder = landlord;
+    bidding_turns = NUM_PLAYERS;
+    bids = {-1, -1, -1, -1};
+    current_player = static_cast<int8_t>(current_player_idx);
+    last_move = desktop_last_move;
+    last_player = static_cast<int8_t>(desktop_last_player);
+    pass_count = static_cast<int8_t>(desktop_pass_count);
+    history.clear();
+    done = false;
+    winner_team = WinnerTeam::NONE;
+    winner_player = -1;
+    redeal_count = 0;
+
+    // Populate played_cards[landlord] with any missing cards so unseen_cards stays exact
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        played_cards[p].fill(0);
+    }
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        int in_hands = 0;
+        for (int p = 0; p < NUM_PLAYERS; ++p) in_hands += hands[p][r];
+        if (in_hands < MAX_COUNTS[r]) {
+            played_cards[landlord][r] = static_cast<uint8_t>(MAX_COUNTS[r] - in_hands);
+        }
+    }
+}
+
+void GameState::deal_cards(Rng& rng, int first_bidder_override) {
+    // Build 108-card deck
+    std::array<uint8_t, DECK_SIZE> deck{};
+    int idx = 0;
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        for (int c = 0; c < MAX_COUNTS[r]; ++c) {
+            deck[idx++] = static_cast<uint8_t>(r);
+        }
+    }
+
+    // Fisher-Yates shuffle
+    for (int i = DECK_SIZE - 1; i > 0; --i) {
+        int j = static_cast<int>(rng.next_bound(static_cast<uint32_t>(i + 1)));
+        std::swap(deck[i], deck[j]);
+    }
+
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        hands[p].fill(0);
+        played_cards[p].fill(0);
+    }
+    bottom_cards.fill(0);
+
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        for (int i = 0; i < HAND_INIT_SIZE; ++i) {
+            ++hands[p][deck[p * HAND_INIT_SIZE + i]];
+        }
+    }
+    for (int i = 0; i < BOTTOM_SIZE; ++i) {
+        ++bottom_cards[deck[NUM_PLAYERS * HAND_INIT_SIZE + i]];
+    }
+
+    history.clear();
+    done = false;
+    winner_team = WinnerTeam::NONE;
+    winner_player = -1;
+    last_move = Move{};
+    last_player = -1;
+    pass_count = 0;
+    bids = {-1, -1, -1, -1};
+
+    if (bidding_mode == BiddingMode::RANDOM) {
+        int8_t ll = static_cast<int8_t>(rng.next_bound(NUM_PLAYERS));
+        first_bidder = ll;
+        bidding_turns = NUM_PLAYERS;
+        finalize_landlord(ll, 1);
+    } else {
+        phase = Phase::BIDDING;
+        highest_bid = 0;
+        highest_bidder = -1;
+        bidding_turns = 0;
+        landlord = -1;
+        if (first_bidder_override >= 0 && first_bidder_override < NUM_PLAYERS) {
+            first_bidder = static_cast<int8_t>(first_bidder_override);
+        } else {
+            first_bidder = static_cast<int8_t>(rng.next_bound(NUM_PLAYERS));
+        }
+        current_player = first_bidder;
+    }
+}
+
+void GameState::finalize_landlord(int8_t ll, int8_t bid_val) {
+    landlord = ll;
+    highest_bid = bid_val;
+    highest_bidder = ll;
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        hands[ll][r] = static_cast<uint8_t>(hands[ll][r] + bottom_cards[r]);
+    }
+    phase = Phase::PLAYING;
+    current_player = ll;
+    last_move = Move{};
+    last_player = -1;
+    pass_count = 0;
+}
+
+std::vector<int8_t> GameState::legal_bids() const {
+    if (phase != Phase::BIDDING || done) {
+        return {};
+    }
+    // Forced rule: w(h_p) >= 2 => unique legal bid is 3
+    if (wild_count(hands[current_player]) >= 2) {
+        return {3};
+    }
+    std::vector<int8_t> res;
+    res.reserve(4);
+    res.push_back(0);
+    for (int8_t b = static_cast<int8_t>(highest_bid + 1); b <= 3; ++b) {
+        res.push_back(b);
+    }
+    return res;
+}
+
+bool GameState::step_bid(int bid) {
+    if (phase != Phase::BIDDING || done) return false;
+    auto legal = legal_bids();
+    if (std::find(legal.begin(), legal.end(), static_cast<int8_t>(bid)) == legal.end()) {
+        return false;
+    }
+
+    bids[current_player] = static_cast<int8_t>(bid);
+    ++bidding_turns;
+    if (bid > highest_bid) {
+        highest_bid = static_cast<int8_t>(bid);
+        highest_bidder = current_player;
+    }
+
+    if (bid == 3) {
+        finalize_landlord(current_player, 3);
+        return true;
+    }
+
+    if (bidding_turns == NUM_PLAYERS) {
+        if (highest_bid > 0) {
+            finalize_landlord(highest_bidder, highest_bid);
+        } else {
+            // Pass-out (流局): redeal automatically preserving first_bidder
+            ++redeal_count;
+            deal_cards(internal_rng_, first_bidder);
+        }
+        return true;
+    }
+
+    current_player = static_cast<int8_t>((current_player + 1) % NUM_PLAYERS);
+    return true;
+}
+
+void GameState::legal_actions(
+    std::vector<Action>& out,
+    MoveGenScratch& scratch,
+    int max_voluntary_wild) const {
+    if (phase != Phase::PLAYING || done) {
+        out.clear();
+        return;
+    }
+    generate_legal_actions(hands[current_player], last_move, out, scratch, max_voluntary_wild);
+}
+
+std::vector<Action> GameState::legal_actions(int max_voluntary_wild) const {
+    std::vector<Action> out;
+    if (phase != Phase::PLAYING || done) {
+        return out;
+    }
+    generate_legal_actions(hands[current_player], last_move, out, max_voluntary_wild);
+    return out;
+}
+
+bool GameState::step_play(const Action& action, bool validate) {
+    if (phase != Phase::PLAYING || done) return false;
+    if (validate && !is_legal_action(hands[current_player], last_move, action)) {
+        return false;
+    }
+
+    const int8_t p = current_player;
+    history.push_back(HistoryEntry{p, action});
+
+    if (action.logic.is_pass()) {
+        ++pass_count;
+        if (pass_count == NUM_PLAYERS - 1) {
+            last_move = Move{};
+            current_player = last_player;
+            last_player = -1;
+            pass_count = 0;
+        } else {
+            current_player = static_cast<int8_t>((p + 1) % NUM_PLAYERS);
+        }
+        return true;
+    }
+
+    // Non-PASS move: deduct physical cards and accumulate played_cards
+    int remaining = 0;
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        hands[p][r] = static_cast<uint8_t>(hands[p][r] - action.phys[r]);
+        played_cards[p][r] = static_cast<uint8_t>(played_cards[p][r] + action.phys[r]);
+        remaining += hands[p][r];
+    }
+
+    if (remaining == 0) {
+        done = true;
+        winner_player = p;
+        winner_team = (p == landlord) ? WinnerTeam::LANDLORD : WinnerTeam::PEASANTS;
+        last_move = action.logic;
+        last_player = p;
+        pass_count = 0;
+        return true;
+    }
+
+    last_move = action.logic;
+    last_player = p;
+    pass_count = 0;
+    current_player = static_cast<int8_t>((p + 1) % NUM_PLAYERS);
+    return true;
+}
+
+std::array<int, NUM_PLAYERS> GameState::rewards() const noexcept {
+    std::array<int, NUM_PLAYERS> r{0, 0, 0, 0};
+    if (!done || landlord < 0) return r;
+    const int M = static_cast<int>(highest_bid);
+    if (winner_team == WinnerTeam::LANDLORD) {
+        for (int p = 0; p < NUM_PLAYERS; ++p) {
+            r[p] = (p == landlord) ? (3 * M) : (-M);
+        }
+    } else if (winner_team == WinnerTeam::PEASANTS) {
+        for (int p = 0; p < NUM_PLAYERS; ++p) {
+            r[p] = (p == landlord) ? (-3 * M) : (M);
+        }
+    }
+    return r;
+}
+
+bool GameState::check_card_conservation() const noexcept {
+    CardCount sum{};
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        for (int r = 0; r < NUM_RANKS; ++r) {
+            sum[r] = static_cast<uint8_t>(sum[r] + hands[p][r] + played_cards[p][r]);
+        }
+    }
+    if (phase == Phase::BIDDING) {
+        for (int r = 0; r < NUM_RANKS; ++r) {
+            sum[r] = static_cast<uint8_t>(sum[r] + bottom_cards[r]);
+        }
+    }
+    return sum == MAX_COUNTS;
+}
+
+}  // namespace fiend
