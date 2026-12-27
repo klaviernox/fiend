@@ -48,7 +48,7 @@ class HistoricalOpponentPool:
         save_to_disk: bool = True,
     ) -> Optional[Path]:
         cpu_dicts = [
-            {k: v.detach().cpu().clone() for k, v in actor.state_dict().items()}
+            {k: v.detach().cpu().clone() for k, v in getattr(actor, "_orig_mod", actor).state_dict().items()}
             for actor in actors
         ]
         tau_val = float(prior_tau)
@@ -77,7 +77,7 @@ class HistoricalOpponentPool:
         idx = int(self.rng.integers(len(self.snapshots)))
         snap = self.snapshots[idx]
         for dst, sd in zip(target_actors, snap.seat_state_dicts):
-            dst.load_state_dict(sd)
+            getattr(dst, "_orig_mod", dst).load_state_dict(sd)
             dst.eval()
         return snap.step, snap.prior_tau
 

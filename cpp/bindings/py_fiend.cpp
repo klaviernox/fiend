@@ -109,6 +109,7 @@ NB_MODULE(_fiend_cpp, m) {
     m.attr("MAX_COUNTS") = fiend::MAX_COUNTS;
     m.attr("SEQ_TO_RANK") = fiend::SEQ_TO_RANK;
     m.attr("THERMO_DIM") = fiend::THERMO_DIM;
+    m.attr("STATE_FEAT_DIM_V1") = fiend::STATE_FEAT_DIM_V1;
     m.attr("STATE_FEAT_DIM") = fiend::STATE_FEAT_DIM;
     m.attr("ORACLE_FEAT_DIM") = fiend::ORACLE_FEAT_DIM;
     m.attr("BID_FEAT_DIM") = fiend::BID_FEAT_DIM;

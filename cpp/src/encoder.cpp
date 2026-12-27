@@ -99,6 +99,37 @@ void encode_state_feature(const GameState& st, float* out) noexcept {
 
     out[off++] = static_cast<float>(st.highest_bid) / 3.0f;
     out[off++] = st.last_move.is_pass() ? 1.0f : 0.0f;
+
+    // 8. Relative 4-player bidding history [802..822) (4 * 5 = 20 dims)
+    //    For each rel seat: [has_bid, bid==0, bid==1, bid==2, bid==3] (all 0 in RANDOM mode)
+    for (int rel = 0; rel < NUM_PLAYERS; ++rel) {
+        const int q = (p + rel) % NUM_PLAYERS;
+        const int8_t b = st.bids[q];
+        if (b >= 0 && b <= 3) {
+            out[off + 0] = 1.0f;
+            out[off + 1 + b] = 1.0f;
+        }
+        off += 5;
+    }
+
+    // 9. Public pass negative-information summary [822..886) (4 * 8 * 2 = 64 dims)
+    //    For each rel seat and each move category (SINGLE..BOMB):
+    //      [weakness_signal in (0, 1] (0 if never passed; higher = passed on smaller rank/bomb),
+    //       pass_freq = min(count, 8) / 8.0]
+    for (int rel = 0; rel < NUM_PLAYERS; ++rel) {
+        const int q = (p + rel) % NUM_PLAYERS;
+        for (int cat = 0; cat < GameState::NUM_PASS_CATS; ++cat) {
+            const uint8_t min_s = st.passed_min_strength[q][cat];
+            const uint8_t cnt = st.passed_counts[q][cat];
+            if (min_s < 255) {
+                const float max_s = (cat == 7) ? 12.0f : 14.0f;
+                const float clamped = std::min(static_cast<float>(min_s), max_s);
+                out[off + 0] = (max_s + 1.0f - clamped) / (max_s + 1.0f);
+            }
+            out[off + 1] = std::min(static_cast<float>(cnt), 8.0f) / 8.0f;
+            off += 2;
+        }
+    }
 }
 
 void encode_bidding_feature(const GameState& st, float* out) noexcept {

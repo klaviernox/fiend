@@ -17,7 +17,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from fiend import BiddingMode, Phase, VecEnv
 from fiend.bots.policy_bot import slice_ragged_obs_to_device
-from fiend.models import BeliefNet, BiddingNet, HeuristicBidder, SeatActor
+from fiend.models import BeliefNet, BiddingNet, HeuristicBidder, SeatActor, load_checkpoint_bundle
 from fiend.models.ragged import segmented_sample
 
 
@@ -33,7 +33,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", type=str, default="standard", choices=["random", "standard"])
     p.add_argument("--num-envs", type=int, default=512)
     p.add_argument("--num-threads", type=int, default=14)
-    p.add_argument("--history-window", type=int, default=24)
+    p.add_argument("--history-window", type=int, default=64)
+    p.add_argument("--history-arch", type=str, default="transformer", choices=["gru", "transformer"])
+    p.add_argument("--history-layers", type=int, default=2)
+    p.add_argument("--backbone-dim", type=int, default=512)
+    p.add_argument("--num-res-blocks", type=int, default=3)
     p.add_argument("--total-steps", type=int, default=2_000_000, help="Total training transitions")
     p.add_argument("--collect-batch-steps", type=int, default=16384, help="Transitions per training round")
     p.add_argument("--batch-size", type=int, default=512)
@@ -185,15 +189,10 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load self-play generator models
-    payload = torch.load(args.play_ckpt, map_location=device, weights_only=True)
-    actors = [SeatActor().to(device).eval() for _ in range(4)]
-    for a, sd in zip(actors, payload["actors"]):
-        a.load_state_dict(sd)
-    bidder_net = None
-    if "bidder" in payload:
-        bidder_net = BiddingNet().to(device).eval()
-        bidder_net.load_state_dict(payload["bidder"])
+    # Load self-play generator models (supports both v1 802d and v2 886d checkpoints automatically)
+    bundle = load_checkpoint_bundle(args.play_ckpt, device=device)
+    actors = bundle.actors
+    bidder_net = bundle.bidder
     heur_bidder = HeuristicBidder()
 
     mode = BiddingMode.STANDARD if args.mode == "standard" else BiddingMode.RANDOM
@@ -225,7 +224,13 @@ def main() -> None:
     )
     print(f"  Collected {len(val_s):,} unseen validation states.", flush=True)
 
-    belief_net = BeliefNet().to(device)
+    belief_net = BeliefNet(
+        backbone_dim=args.backbone_dim,
+        num_res_blocks=args.num_res_blocks,
+        history_arch=args.history_arch,
+        history_layers=args.history_layers,
+        max_history_window=max(64, args.history_window),
+    ).to(device)
     n_params = sum(p.numel() for p in belief_net.parameters())
     print(f"  BeliefNet params: {n_params/1e6:.2f}M", flush=True)
 
@@ -289,10 +294,16 @@ def main() -> None:
                 f"Bomb F1={vm['val/bomb_f1']:.3f} (P={vm['val/bomb_prec']:.2f}, R={vm['val/bomb_rec']:.2f})",
                 flush=True,
             )
-            torch.save({"step": seen, "belief": belief_net.state_dict(), "val_metrics": vm}, ckpt_dir / "latest.pt")
+            save_payload = {
+                "step": seen,
+                "model_config": belief_net.model_config,
+                "belief": belief_net.state_dict(),
+                "val_metrics": vm,
+            }
+            torch.save(save_payload, ckpt_dir / "latest.pt")
             if vm["val/own_nll"] < best_val_nll:
                 best_val_nll = vm["val/own_nll"]
-                torch.save({"step": seen, "belief": belief_net.state_dict(), "val_metrics": vm}, ckpt_dir / "best_belief.pt")
+                torch.save(save_payload, ckpt_dir / "best_belief.pt")
             writer.flush()
 
     writer.close()

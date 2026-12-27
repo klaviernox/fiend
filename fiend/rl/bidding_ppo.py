@@ -389,6 +389,9 @@ class JointBidPlayConfig:
     backbone_dim: int = 512
     embed_dim: int = 256
     num_res_blocks: int = 3
+    history_arch: str = "gru"
+    history_layers: int = 1
+    history_heads: int = 4
 
     device: str = "cuda"
     use_bf16: bool = True
@@ -404,19 +407,25 @@ class JointBidPlayTrainer:
         self.rng = np.random.default_rng(cfg.seed)
 
         self.bidder = BiddingNet().to(self.device)
-        self.actors: List[SeatActor] = [
-            SeatActor(
-                hist_dim=cfg.hist_dim,
-                backbone_dim=cfg.backbone_dim,
-                embed_dim=cfg.embed_dim,
-                num_res_blocks=cfg.num_res_blocks,
-            ).to(self.device)
-            for _ in range(4)
-        ]
+        actor_kw = dict(
+            hist_dim=cfg.hist_dim,
+            backbone_dim=cfg.backbone_dim,
+            embed_dim=cfg.embed_dim,
+            num_res_blocks=cfg.num_res_blocks,
+            history_arch=cfg.history_arch,
+            history_layers=cfg.history_layers,
+            history_heads=cfg.history_heads,
+            max_history_window=max(64, cfg.history_window),
+        )
+        self.actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
         self.critic = OracleCritic(
             hist_dim=cfg.hist_dim,
             backbone_dim=cfg.backbone_dim,
             num_res_blocks=cfg.num_res_blocks,
+            history_arch=cfg.history_arch,
+            history_layers=cfg.history_layers,
+            history_heads=cfg.history_heads,
+            max_history_window=max(64, cfg.history_window),
         ).to(self.device)
 
         self.bid_opt = torch.optim.AdamW(self.bidder.parameters(), lr=cfg.bid_lr, eps=1e-5, weight_decay=1e-4)
@@ -467,6 +476,11 @@ class JointBidPlayTrainer:
                 "bid_update_count": self.bid_update_count,
                 "total_play_steps": self.total_play_steps,
                 "total_bid_steps": self.total_bid_steps,
+                "history_window": self.cfg.history_window,
+                "model_config": {
+                    "actor": getattr(self.actors[0], "model_config", None),
+                    "critic": getattr(self.critic, "model_config", None),
+                },
                 "bidder": self.bidder.state_dict(),
                 "actors": [a.state_dict() for a in self.actors],
                 "critic": self.critic.state_dict(),

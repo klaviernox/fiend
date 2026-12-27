@@ -18,6 +18,7 @@ from fiend import (
 from fiend.bots.heuristic_bot import BaseBot
 from fiend.bots.policy_bot import slice_ragged_obs_to_device
 from fiend.models.actor import SeatActor
+from fiend.models.batched_actor import Batched4SeatActor
 from fiend.models.belief import BeliefNet
 from fiend.models.critic import OracleCritic
 from fiend.models.ragged import segmented_log_softmax, segmented_sample
@@ -38,6 +39,8 @@ class BeliefSearchConfig:
     history_window: int = 24
     num_threads: int = 12
     use_bf16: bool = True
+    use_pinned_memory: bool = True      # Reusable pinned host staging buffers for fast H2D DMA
+    use_compile: bool = False           # Optional torch.compile on actors & critic
     seed: int = 2026
 
 
@@ -77,13 +80,39 @@ class BeliefSearchEngine:
         self.cfg = cfg or BeliefSearchConfig()
         self.device = torch.device(device if (str(device) != "cuda" or torch.cuda.is_available()) else "cpu")
         self.use_bf16 = self.cfg.use_bf16 and (self.device.type == "cuda")
+        self.batched_actors = Batched4SeatActor(self.actors).to(
+            device=self.device, dtype=(torch.bfloat16 if self.use_bf16 else torch.float32)
+        ).eval()
+        self.use_pinned = self.cfg.use_pinned_memory and (self.device.type == "cuda")
+        self._pinned_cache: Dict[str, torch.Tensor] = {}
         self._rng = np.random.default_rng(self.cfg.seed)
+
+        if self.cfg.use_compile and hasattr(torch, "compile"):
+            try:
+                self.actors = [torch.compile(a, mode="default") for a in self.actors]
+                self.critic = torch.compile(self.critic, mode="default")
+            except Exception:
+                pass
 
         # Live profiling counters
         self.total_decisions = 0
         self.searched_decisions = 0
         self.endgame_decisions = 0
         self.total_search_ms = 0.0
+
+    def _to_device(self, arr: np.ndarray, key: str) -> torch.Tensor:
+        """Fast numpy -> GPU transfer via reusable pinned host staging buffer when on CUDA."""
+        t_cpu = torch.from_numpy(arr)
+        if not self.use_pinned:
+            return t_cpu.to(self.device, non_blocking=True)
+        buf = self._pinned_cache.get(key)
+        if buf is None or buf.dtype != t_cpu.dtype or buf.numel() < t_cpu.numel():
+            cap = max(t_cpu.numel(), int(t_cpu.numel() * 1.25))
+            buf = torch.empty((cap,), dtype=t_cpu.dtype, pin_memory=True)
+            self._pinned_cache[key] = buf
+        view = buf[: t_cpu.numel()].view_as(t_cpu)
+        view.copy_(t_cpu)
+        return view.to(self.device, non_blocking=True)
 
     def reset_stats(self) -> None:
         self.total_decisions = 0
@@ -140,37 +169,43 @@ class BeliefSearchEngine:
             return root_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
 
         # Otherwise run batched GPU SeatActor rollout for `rollout_depth` plies
+        # Phase-2 optimization: single contiguous H2D upload per ply, fused 4-seat Batched4SeatActor
+        # (zero GPU->CPU syncs inside ply, single bmm across all 4 seats), and 1 D2H sync per ply!
         need_actions_first = cfg.rollout_depth > 0
         obs = batch_cpp.observe(include_actions=need_actions_first, include_oracle=(cfg.rollout_depth == 0))
 
         for ply in range(cfg.rollout_depth):
-            active = np.flatnonzero(obs["dones"] == 0)
-            if len(active) == 0:
+            dones_np = obs["dones"]
+            active_mask_np = dones_np == 0
+            if not np.any(active_mask_np):
                 break
-            actions_m = np.zeros(M, dtype=np.int32)
-            rel_seats = obs["relative_seats"][active]
-            with amp_ctx:
-                for seat in range(4):
-                    sm = rel_seats == seat
-                    if not np.any(sm):
-                        continue
-                    s_envs = active[sm]
-                    sb = slice_ragged_obs_to_device(obs, s_envs, self.device, include_groups=False)
-                    logits = self.actors[seat](
-                        sb["state_feats"],
-                        sb["history_raw"],
-                        sb["history_lens"],
-                        sb["raw_actions"],
-                        sb["hands"],
-                        sb["env_ids"],
-                        sb["action_group_counts"],
-                        prior_tau=0.0,
-                    )
-                    c_loc, _ = segmented_sample(
-                        logits, sb["env_ids"], sb["offsets"], len(s_envs), greedy=True
-                    )
-                    actions_m[s_envs] = c_loc.cpu().numpy()
 
+            sf_all = self._to_device(obs["state_feats"], "sf")
+            hr_all = self._to_device(obs["history_raw"], "hr")
+            hl_all = self._to_device(obs["history_lens"], "hl")
+            hands_all = self._to_device(obs["hands"], "hands")
+            raw_all = self._to_device(obs["raw_actions"], "raw")
+            env_ids_all = self._to_device(obs["env_ids"], "env_ids").to(torch.long)
+            offsets_all = self._to_device(obs["offsets"], "offsets").to(torch.long)
+            gcnt_all = self._to_device(obs["action_group_counts"], "gcnt")
+
+            with amp_ctx:
+                logits_all = self.batched_actors.forward_all(
+                    state_feats=sf_all,
+                    history_raw=hr_all,
+                    history_lens=hl_all,
+                    hands=hands_all,
+                    raw_actions=raw_all,
+                    env_ids=env_ids_all,
+                    action_group_counts=gcnt_all,
+                    rel_seats_np=obs["relative_seats"],
+                    active_mask_np=active_mask_np,
+                    offsets_np=obs["offsets"],
+                    prior_tau=0.0,
+                )
+                c_loc, _ = segmented_sample(logits_all, env_ids_all, offsets_all, M, greedy=True)
+
+            actions_m = c_loc.to(torch.int32).cpu().numpy()
             is_last_ply = (ply == cfg.rollout_depth - 1)
             obs = batch_cpp.step(
                 actions_m,

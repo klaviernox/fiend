@@ -10,9 +10,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fiend import BiddingMode, VecEnv, WinnerTeam
+from fiend import BiddingMode, Phase, VecEnv, WinnerTeam
 from fiend.bots.policy_bot import NeuralPolicyBot, slice_ragged_obs_to_device
 from fiend.models.actor import SeatActor
+from fiend.models.bidder import BiddingNet, HeuristicBidder
 from fiend.models.critic import OracleCritic
 from fiend.rl.buffer import SeatRolloutBuffer
 from fiend.rl.league import HistoricalOpponentPool
@@ -33,6 +34,9 @@ class PPOConfig:
     num_threads: int = 14
     history_window: int = 24
     max_voluntary_wild: int = 4
+    standard_bid_prob: float = 0.0
+    bidder_ckpt: Optional[str] = None
+    bid_greedy: bool = False
     seed: int = 42
 
     # Rollout & Minibatching
@@ -72,10 +76,14 @@ class PPOConfig:
     backbone_dim: int = 512
     embed_dim: int = 256
     num_res_blocks: int = 3
+    history_arch: str = "gru"
+    history_layers: int = 1
+    history_heads: int = 4
 
     # System
     device: str = "cuda"
     use_bf16: bool = True
+    use_compile: bool = False
     checkpoint_dir: str = "checkpoints/play_v1"
     log_dir: str = "runs/play_v1"
 
@@ -90,24 +98,18 @@ class CTDEPPOTrainer:
         self.rng = np.random.default_rng(cfg.seed)
 
         # 4 independent SeatActors + 1 shared OracleCritic
-        self.actors: List[SeatActor] = [
-            SeatActor(
-                hist_dim=cfg.hist_dim,
-                backbone_dim=cfg.backbone_dim,
-                embed_dim=cfg.embed_dim,
-                num_res_blocks=cfg.num_res_blocks,
-            ).to(self.device)
-            for _ in range(4)
-        ]
-        self.frozen_actors: List[SeatActor] = [
-            SeatActor(
-                hist_dim=cfg.hist_dim,
-                backbone_dim=cfg.backbone_dim,
-                embed_dim=cfg.embed_dim,
-                num_res_blocks=cfg.num_res_blocks,
-            ).to(self.device)
-            for _ in range(4)
-        ]
+        actor_kw = dict(
+            hist_dim=cfg.hist_dim,
+            backbone_dim=cfg.backbone_dim,
+            embed_dim=cfg.embed_dim,
+            num_res_blocks=cfg.num_res_blocks,
+            history_arch=cfg.history_arch,
+            history_layers=cfg.history_layers,
+            history_heads=cfg.history_heads,
+            max_history_window=max(64, cfg.history_window),
+        )
+        self.actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
+        self.frozen_actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
         for fa in self.frozen_actors:
             fa.eval()
             for p in fa.parameters():
@@ -117,7 +119,18 @@ class CTDEPPOTrainer:
             hist_dim=cfg.hist_dim,
             backbone_dim=cfg.backbone_dim,
             num_res_blocks=cfg.num_res_blocks,
+            history_arch=cfg.history_arch,
+            history_layers=cfg.history_layers,
+            history_heads=cfg.history_heads,
+            max_history_window=max(64, cfg.history_window),
         ).to(self.device)
+
+        if cfg.use_compile and hasattr(torch, "compile"):
+            try:
+                self.actors = [torch.compile(a, mode="default") for a in self.actors]
+                self.critic = torch.compile(self.critic, mode="default")
+            except Exception:
+                pass
 
         self.actor_opts = [
             torch.optim.AdamW(a.parameters(), lr=cfg.actor_lr, eps=1e-5, weight_decay=cfg.weight_decay)
@@ -127,18 +140,30 @@ class CTDEPPOTrainer:
             self.critic.parameters(), lr=cfg.critic_lr, eps=1e-5, weight_decay=cfg.weight_decay
         )
 
+        # Optional frozen BiddingNet for mixed STANDARD+RANDOM play training
+        self.bidder_net: Optional[BiddingNet] = None
+        if cfg.bidder_ckpt:
+            bp = torch.load(cfg.bidder_ckpt, map_location=self.device, weights_only=True)
+            if "bidder" in bp:
+                self.bidder_net = BiddingNet().to(self.device).eval()
+                self.bidder_net.load_state_dict(bp["bidder"])
+                for p in self.bidder_net.parameters():
+                    p.requires_grad_(False)
+        self.heur_bidder = HeuristicBidder(name="HeuristicBidder")
+
         # Environment & buffers
         self.vec_env = VecEnv(
             num_envs=cfg.num_envs,
             num_threads=cfg.num_threads,
             seed=cfg.seed,
-            mode=BiddingMode.RANDOM,
+            mode=BiddingMode.STANDARD if cfg.standard_bid_prob >= 1.0 else BiddingMode.RANDOM,
             history_window=cfg.history_window,
             max_voluntary_wild=cfg.max_voluntary_wild,
             auto_advance_forced=True,
             auto_reset=True,
             include_oracle=True,
         )
+        self.vec_env.set_standard_bid_prob(cfg.standard_bid_prob)
         self.buffers = [
             SeatRolloutBuffer(seat_id=k, num_envs=cfg.num_envs, history_window=cfg.history_window)
             for k in range(4)
@@ -252,27 +277,43 @@ class CTDEPPOTrainer:
 
         while min(len(b) for b in self.buffers) < self.cfg.steps_per_seat:
             obs = self.obs
+            phases = obs["phases"]
+            is_playing = phases == int(Phase.PLAYING)
+            bid_envs = np.flatnonzero(phases == int(Phase.BIDDING))
             rel_seats = obs["relative_seats"]
             trainable_mask = self._is_env_seat_trainable(self.env_match_mode, rel_seats)
             is_selfplay_env = self.env_match_mode == 0
 
-            # Track max actions in any env
-            env_act_counts = np.diff(obs["offsets"])
-            cur_max = int(env_act_counts.max()) if len(env_act_counts) > 0 else 0
-            if cur_max > max_acts_seen:
-                max_acts_seen = cur_max
+            # Track max actions in any playing env
+            if np.any(is_playing):
+                env_act_counts = np.diff(obs["offsets"])[is_playing]
+                cur_max = int(env_act_counts.max()) if len(env_act_counts) > 0 else 0
+                if cur_max > max_acts_seen:
+                    max_acts_seen = cur_max
 
             seat_tr_records: List[Tuple[int, np.ndarray, np.ndarray]] = []
 
-            # Queue Critic + all 4 Trainable Actors + all 4 Frozen Actors asynchronously onto GPU stream
+            # Queue Bidding + Critic + all 4 Trainable Actors + all 4 Frozen Actors onto GPU stream
             with amp_ctx:
+                if len(bid_envs) > 0:
+                    if self.bidder_net is not None:
+                        bf_t = torch.from_numpy(obs["bid_feats"][bid_envs]).to(self.device, non_blocking=True)
+                        mk_t = torch.from_numpy(obs["legal_bid_masks"][bid_envs]).to(self.device, non_blocking=True)
+                        c_bid, _, _ = self.bidder_net.act(bf_t, mk_t, greedy=self.cfg.bid_greedy)
+                        bid_envs_t = torch.from_numpy(bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                        chosen_gpu[bid_envs_t] = c_bid.to(torch.int32)
+                    else:
+                        b_np = self.heur_bidder.select_bids(obs, bid_envs)
+                        bid_envs_t = torch.from_numpy(bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                        chosen_gpu[bid_envs_t] = torch.from_numpy(b_np).to(self.device, dtype=torch.int32, non_blocking=True)
+
                 oracle_t = torch.from_numpy(obs["oracle_feats"]).to(self.device, non_blocking=True)
                 hist_t = torch.from_numpy(obs["history_raw"]).to(self.device, non_blocking=True)
                 hlen_t = torch.from_numpy(obs["history_lens"]).to(self.device, non_blocking=True)
                 p_hat_gpu = self.critic.predict_prob(oracle_t, hist_t, hlen_t)
 
                 for seat in range(4):
-                    seat_mask = rel_seats == seat
+                    seat_mask = is_playing & (rel_seats == seat)
 
                     # Trainable envs for this seat
                     tr_envs = np.flatnonzero(seat_mask & trainable_mask)
@@ -369,7 +410,7 @@ class CTDEPPOTrainer:
 
             # 3. Step C++ VecEnv
             next_obs = self.vec_env.step(chosen_all)
-            rollout_dec_steps += B
+            rollout_dec_steps += int(is_playing.sum())
             rollout_forced_steps += int(next_obs["forced_steps"].sum())
 
             # 4. Finalize any completed episodes across all 4 seat buffers
@@ -612,17 +653,28 @@ class CTDEPPOTrainer:
             name=name,
         )
 
+    @staticmethod
+    def _raw_mod(m: nn.Module) -> nn.Module:
+        return getattr(m, "_orig_mod", m)
+
     def save_checkpoint(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        raw_actors = [self._raw_mod(a) for a in self.actors]
+        raw_critic = self._raw_mod(self.critic)
         torch.save(
             {
                 "update_count": self.update_count,
                 "total_decision_steps": self.total_decision_steps,
                 "total_raw_steps": self.total_raw_steps,
                 "active_prior_tau": self.active_prior_tau,
-                "actors": [a.state_dict() for a in self.actors],
-                "critic": self.critic.state_dict(),
+                "history_window": self.cfg.history_window,
+                "model_config": {
+                    "actor": getattr(raw_actors[0], "model_config", None),
+                    "critic": getattr(raw_critic, "model_config", None),
+                },
+                "actors": [a.state_dict() for a in raw_actors],
+                "critic": raw_critic.state_dict(),
                 "actor_opts": [o.state_dict() for o in self.actor_opts],
                 "critic_opt": self.critic_opt.state_dict(),
             },
@@ -637,8 +689,8 @@ class CTDEPPOTrainer:
     ) -> None:
         payload = torch.load(path, map_location=self.device, weights_only=True)
         for a, sd in zip(self.actors, payload["actors"]):
-            a.load_state_dict(sd)
-        self.critic.load_state_dict(payload["critic"])
+            self._raw_mod(a).load_state_dict(sd)
+        self._raw_mod(self.critic).load_state_dict(payload["critic"])
         if load_optimizers and "actor_opts" in payload:
             for o, sd in zip(self.actor_opts, payload["actor_opts"]):
                 o.load_state_dict(sd)

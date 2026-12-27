@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 
+from fiend import ORACLE_FEAT_DIM, STATE_FEAT_DIM
 from fiend.bots import RandomBot
 from fiend.eval import DuplicateEvaluator
 from fiend.models import OracleCritic, SeatActor
@@ -132,8 +133,8 @@ def test_probability_space_gae_and_action_budgeted_batching():
         np.cumsum(lens, out=offsets[1:])
         n = int(offsets[-1])
         return {
-            "state_feats": np.zeros((2, 802), dtype=np.float32),
-            "oracle_feats": np.zeros((2, 1126), dtype=np.float32),
+            "state_feats": np.zeros((2, STATE_FEAT_DIM), dtype=np.float32),
+            "oracle_feats": np.zeros((2, ORACLE_FEAT_DIM), dtype=np.float32),
             "history_raw": np.zeros((2, 4, 22), dtype=np.uint8),
             "history_lens": np.zeros(2, dtype=np.int32),
             "hands": np.ones((2, 15), dtype=np.uint8),

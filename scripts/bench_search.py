@@ -13,7 +13,7 @@ import torch
 from fiend import BiddingMode
 from fiend.bots.policy_bot import NeuralPolicyBot
 from fiend.eval import BiddingDuplicateEvaluator, DuplicateEvaluator, NeuralBidder
-from fiend.models import BeliefNet, BiddingNet, OracleCritic, SeatActor
+from fiend.models import load_checkpoint_bundle
 from fiend.search import BeliefSearchBot, BeliefSearchConfig
 
 
@@ -43,6 +43,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--endgame-max-nodes", type=int, default=80000)
     p.add_argument("--no-endgame", action="store_true")
     p.add_argument("--no-belief", action="store_true", help="Ablation: use uniform determinizer instead of BeliefNet")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile on search actors & critic")
+    p.add_argument("--history-window", type=int, default=24)
     p.add_argument("--num-threads", type=int, default=12)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--no-bf16", action="store_true")
@@ -50,25 +52,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_models(play_ckpt: str, belief_ckpt: str | None, device: torch.device):
-    payload = torch.load(play_ckpt, map_location=device, weights_only=True)
-    actors = [SeatActor().to(device).eval() for _ in range(4)]
-    for a, sd in zip(actors, payload["actors"]):
-        a.load_state_dict(sd)
-    critic = OracleCritic().to(device).eval()
-    critic.load_state_dict(payload["critic"])
-
-    bidder = None
-    if "bidder" in payload:
-        bidder = BiddingNet().to(device).eval()
-        bidder.load_state_dict(payload["bidder"])
-
-    belief = None
-    if belief_ckpt and Path(belief_ckpt).exists():
-        bp = torch.load(belief_ckpt, map_location=device, weights_only=True)
-        belief = BeliefNet().to(device).eval()
-        belief.load_state_dict(bp["belief"])
-
-    return actors, critic, bidder, belief
+    b_path = belief_ckpt if (belief_ckpt and Path(belief_ckpt).exists()) else None
+    bundle = load_checkpoint_bundle(play_ckpt, device=device, belief_ckpt=b_path)
+    return bundle.actors, bundle.critic, bundle.bidder, bundle.belief
 
 
 def main() -> None:
@@ -89,8 +75,10 @@ def main() -> None:
         use_endgame_solver=not args.no_endgame,
         endgame_card_threshold=args.endgame_threshold,
         endgame_max_nodes=args.endgame_max_nodes,
+        history_window=args.history_window,
         num_threads=args.num_threads,
         use_bf16=use_bf16,
+        use_compile=args.compile,
     )
 
     tag_b = "Belief" if belief is not None else "Uniform"

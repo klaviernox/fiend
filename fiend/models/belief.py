@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fiend import STATE_FEAT_DIM
+from fiend import STATE_FEAT_DIM, THERMO_DIM
 from fiend.models.actor import HistoryEncoder, ResMLPBlock
+
+_OPP_HANDS_DIM = 3 * THERMO_DIM  # 324
 
 
 class BeliefNet(nn.Module):
@@ -33,9 +35,33 @@ class BeliefNet(nn.Module):
         hist_dim: int = 128,
         backbone_dim: int = 512,
         num_res_blocks: int = 3,
+        history_arch: str = "gru",
+        history_layers: int = 1,
+        history_heads: int = 4,
+        max_history_window: int = 64,
+        history_slice_window: Optional[int] = None,
     ) -> None:
         super().__init__()
-        self.history_encoder = HistoryEncoder(hidden_dim=hist_dim)
+        self.state_dim = state_dim
+        self.model_config: Dict[str, Any] = {
+            "state_dim": state_dim,
+            "hist_dim": hist_dim,
+            "backbone_dim": backbone_dim,
+            "num_res_blocks": num_res_blocks,
+            "history_arch": history_arch,
+            "history_layers": history_layers,
+            "history_heads": history_heads,
+            "max_history_window": max_history_window,
+            "history_slice_window": history_slice_window,
+        }
+        self.history_encoder = HistoryEncoder(
+            hidden_dim=hist_dim,
+            arch=history_arch,
+            num_layers=history_layers,
+            num_heads=history_heads,
+            max_history_window=max_history_window,
+            slice_window=history_slice_window,
+        )
         self.in_proj = nn.Sequential(
             nn.Linear(state_dim + hist_dim, backbone_dim),
             nn.LayerNorm(backbone_dim),
@@ -58,6 +84,8 @@ class BeliefNet(nn.Module):
         history_raw: torch.Tensor,
         history_lens: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if state_feats.shape[-1] > self.state_dim:
+            state_feats = state_feats[..., : self.state_dim]
         h_hist = self.history_encoder(history_raw, history_lens)
         x = torch.cat([state_feats.to(h_hist.dtype), h_hist], dim=-1)
         x = self.in_proj(x)
@@ -104,9 +132,9 @@ class BeliefNet(nn.Module):
 
     @staticmethod
     def extract_opponent_hands_from_oracle(oracle_feats: torch.Tensor) -> torch.Tensor:
-        """Decode exact ground-truth relative opponent card counts [B, 3, 15] (int64) from oracle_feats [B, 1126]."""
-        # oracle_feats[:, 802:1126] stores 3 opponent hands in 108-dim Thermometer each (rel = 1, 2, 3)
-        opp_thermo = oracle_feats[:, 802:1126].view(-1, 3, 108)
+        """Decode exact ground-truth relative opponent card counts [B, 3, 15] (int64) from oracle_feats."""
+        # The last 3 * 108 = 324 columns of oracle_feats always store the 3 opponent hands (rel = 1, 2, 3)
+        opp_thermo = oracle_feats[:, -_OPP_HANDS_DIM:].view(-1, 3, 108)
         nat = opp_thermo[:, :, :104].view(-1, 3, 13, 8).sum(dim=-1)
         sj = opp_thermo[:, :, 104:106].sum(dim=-1, keepdim=True)
         bj = opp_thermo[:, :, 106:108].sum(dim=-1, keepdim=True)

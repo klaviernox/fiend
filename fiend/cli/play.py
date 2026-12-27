@@ -30,6 +30,7 @@ from fiend.bots.heuristic_bot import HeuristicBot
 from fiend.models.actor import SeatActor
 from fiend.models.belief import BeliefNet
 from fiend.models.bidder import BiddingNet, HeuristicBidder
+from fiend.models.checkpoint import load_checkpoint_bundle
 from fiend.models.critic import OracleCritic
 from fiend.models.ragged import segmented_log_softmax
 from fiend.search import BeliefSearchConfig, BeliefSearchEngine, SearchResult
@@ -143,27 +144,25 @@ class AIInspector:
         self.prior_tau = 0.0
 
         if ckpt_path:
-            payload = torch.load(ckpt_path, map_location=self.device, weights_only=True)
-            if "actors" in payload:
-                self.actors = [SeatActor().to(self.device).eval() for _ in range(4)]
-                for a, sd in zip(self.actors, payload["actors"]):
-                    a.load_state_dict(sd)
+            bundle = load_checkpoint_bundle(ckpt_path, device=self.device, belief_ckpt=belief_ckpt)
+            if bundle.actors:
+                self.actors = bundle.actors
                 self.has_neural_play = True
-                self.prior_tau = float(payload.get("prior_tau", 0.0))
-            if "critic" in payload:
-                self.critic = OracleCritic().to(self.device).eval()
-                self.critic.load_state_dict(payload["critic"])
+                self.prior_tau = bundle.prior_tau
+            if bundle.critic is not None:
+                self.critic = bundle.critic
                 self.has_neural_critic = True
-            if "bidder" in payload:
-                self.bidder = BiddingNet().to(self.device).eval()
-                self.bidder.load_state_dict(payload["bidder"])
+            if bundle.bidder is not None:
+                self.bidder = bundle.bidder
                 self.has_neural_bidder = True
-
-        if belief_ckpt:
+            if bundle.belief is not None:
+                self.belief_net = bundle.belief
+                self.has_belief_net = True
+        elif belief_ckpt:
             bp = torch.load(belief_ckpt, map_location=self.device, weights_only=True)
-            sd = bp["belief"] if "belief" in bp else bp
-            self.belief_net = BeliefNet().to(self.device).eval()
-            self.belief_net.load_state_dict(sd)
+            bsd = bp["belief"] if "belief" in bp else bp
+            from fiend.models.checkpoint import build_belief_from_state_dict
+            self.belief_net = build_belief_from_state_dict(bsd, device=self.device, meta=bp.get("model_config"))
             self.has_belief_net = True
 
         if use_search and self.has_neural_play and self.has_neural_critic and self.critic is not None:

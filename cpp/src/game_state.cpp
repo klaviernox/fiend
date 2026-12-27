@@ -51,6 +51,8 @@ void GameState::setup_custom_playing(
     // Populate played_cards[landlord] with any missing cards so unseen_cards stays exact
     for (int p = 0; p < NUM_PLAYERS; ++p) {
         played_cards[p].fill(0);
+        passed_min_strength[p].fill(255);
+        passed_counts[p].fill(0);
     }
     for (int r = 0; r < NUM_RANKS; ++r) {
         int in_hands = 0;
@@ -80,6 +82,8 @@ void GameState::deal_cards(Rng& rng, int first_bidder_override) {
     for (int p = 0; p < NUM_PLAYERS; ++p) {
         hands[p].fill(0);
         played_cards[p].fill(0);
+        passed_min_strength[p].fill(255);
+        passed_counts[p].fill(0);
     }
     bottom_cards.fill(0);
 
@@ -216,6 +220,21 @@ bool GameState::step_play(const Action& action, bool validate) {
     history.push_back(HistoryEntry{p, action});
 
     if (action.logic.is_pass()) {
+        if (!last_move.is_pass()) {
+            const int mt = static_cast<int>(last_move.type);
+            if (mt >= 1 && mt <= NUM_PASS_CATS) {
+                const int cat = mt - 1;
+                const uint8_t strength = (last_move.type == MoveType::BOMB)
+                    ? last_move.length
+                    : last_move.rank;
+                if (strength < passed_min_strength[p][cat]) {
+                    passed_min_strength[p][cat] = strength;
+                }
+                if (passed_counts[p][cat] < 255) {
+                    ++passed_counts[p][cat];
+                }
+            }
+        }
         ++pass_count;
         if (pass_count == NUM_PLAYERS - 1) {
             last_move = Move{};

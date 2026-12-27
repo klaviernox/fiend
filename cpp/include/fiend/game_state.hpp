@@ -87,6 +87,12 @@ public:
     int8_t last_player = -1;
     int8_t pass_count = 0;
     std::array<CardCount, NUM_PLAYERS> played_cards{};
+    // Public negative-information tracking across the full game (MoveType 1..8 -> cat 0..7):
+    // passed_min_strength[p][cat]: smallest rank (0..14) or bomb length (4..12) passed by player p (255 = never)
+    // passed_counts[p][cat]: number of times player p passed on category cat
+    static constexpr int NUM_PASS_CATS = 8;
+    std::array<std::array<uint8_t, NUM_PASS_CATS>, NUM_PLAYERS> passed_min_strength{};
+    std::array<std::array<uint8_t, NUM_PASS_CATS>, NUM_PLAYERS> passed_counts{};
     std::vector<HistoryEntry> history;
     bool done = false;
     WinnerTeam winner_team = WinnerTeam::NONE;

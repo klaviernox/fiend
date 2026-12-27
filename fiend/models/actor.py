@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from fiend import ACTION_FEAT_DIM, STATE_FEAT_DIM
 from fiend.models.features import HISTORY_FEAT_DIM, ActionFeatureUnpacker, HistoryFeatureUnpacker
@@ -29,30 +30,131 @@ class ResMLPBlock(nn.Module):
         return x + h
 
 
-class HistoryEncoder(nn.Module):
-    """Lightweight GRU aggregating compact 22B right-aligned history window."""
+class TransformerHistoryBlock(nn.Module):
+    """Pre-LN Transformer block using PyTorch SDPA (100% TensorCore & torch.compile friendly)."""
 
-    def __init__(self, hidden_dim: int = 128) -> None:
+    def __init__(self, dim: int, num_heads: int = 4, ffn_mult: int = 2) -> None:
         super().__init__()
+        assert dim % num_heads == 0, f"dim ({dim}) must be divisible by num_heads ({num_heads})"
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.out_proj = nn.Linear(dim, dim)
+
+        self.norm2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim * ffn_mult)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(dim * ffn_mult, dim)
+
+        # Small residual branch init for stable early-stage PPO training
+        nn.init.orthogonal_(self.out_proj.weight, gain=0.2)
+        nn.init.zeros_(self.out_proj.bias)
+        nn.init.orthogonal_(self.fc2.weight, gain=0.2)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        # x: [B, T, D], attn_mask: [B, 1, 1, T] bool (True = keep/attend)
+        B, T, D = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(B, T, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)  # [B, H, T, Dh]
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        x = x + self.out_proj(attn_out)
+
+        x = x + self.fc2(self.act(self.fc1(self.norm2(x))))
+        return x
+
+
+class HistoryEncoder(nn.Module):
+    """Aggregates compact 22B right-aligned history window via GRU or Pre-LN Transformer.
+
+    Supports:
+      - arch='gru' (num_layers=1 or 2): 100% state_dict-compatible with v1 checkpoints when num_layers=1.
+      - arch='transformer' (num_layers=2, num_heads=4): Parallel SDPA over right-aligned past moves
+        with exact relative-recency positional embeddings and [CLS] attention pooling.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        arch: str = "gru",
+        num_layers: int = 1,
+        num_heads: int = 4,
+        max_history_window: int = 64,
+        slice_window: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        if arch not in ("gru", "transformer"):
+            raise ValueError(f"Unsupported history arch: {arch!r} (expected 'gru' or 'transformer')")
+        self.hidden_dim = hidden_dim
+        self.arch = arch
+        self.num_layers = num_layers
+        self.num_heads = num_heads
+        self.max_history_window = max_history_window
+        self.slice_window = slice_window
+
         self.unpacker = HistoryFeatureUnpacker()
         self.proj = nn.Sequential(
             nn.Linear(HISTORY_FEAT_DIM, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
-        self.gru = nn.GRU(hidden_dim, hidden_dim, num_layers=1, batch_first=True)
-        self.hidden_dim = hidden_dim
+
+        if arch == "gru":
+            self.gru = nn.GRU(hidden_dim, hidden_dim, num_layers=num_layers, batch_first=True)
+        else:
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+            self.pos_emb = nn.Parameter(torch.randn(1, max_history_window, hidden_dim) * 0.02)
+            self.blocks = nn.ModuleList(
+                [TransformerHistoryBlock(hidden_dim, num_heads=num_heads, ffn_mult=2) for _ in range(num_layers)]
+            )
+            self.out_norm = nn.LayerNorm(hidden_dim)
 
     def forward(self, history_raw: torch.Tensor, history_lens: torch.Tensor) -> torch.Tensor:
-        # history_raw: [B, L, 22] uint8; history_lens: [B] int32
+        # history_raw: [B, L, 22] uint8 (right-aligned); history_lens: [B] int32
         B, L, _ = history_raw.shape
+        out_dtype = self.proj[0].weight.dtype
         if L == 0:
-            return torch.zeros((B, self.hidden_dim), dtype=self.proj[0].weight.dtype, device=history_raw.device)
+            return torch.zeros((B, self.hidden_dim), dtype=out_dtype, device=history_raw.device)
 
-        x = self.unpacker(history_raw, dtype=self.proj[0].weight.dtype)
+        # Optional tail slicing for backward compatibility (e.g. v1 L=24 models running inside L=64 VecEnv)
+        cap = self.slice_window
+        if self.arch == "transformer":
+            cap = self.max_history_window if cap is None else min(cap, self.max_history_window)
+        if cap is not None and L > cap:
+            history_raw = history_raw[:, -cap:, :]
+            L = cap
+
+        x = self.unpacker(history_raw, dtype=out_dtype)
         x = self.proj(x)
-        _, h_n = self.gru(x)  # [1, B, H]
-        h = h_n.squeeze(0)    # [B, H]
+
+        if self.arch == "gru":
+            _, h_n = self.gru(x)  # [num_layers, B, H]
+            h = h_n[-1]           # [B, H]
+            has_hist = (history_lens > 0).to(h.dtype).unsqueeze(-1)
+            return h * has_hist
+
+        # Transformer: exact recency positional embedding (right-aligned: index L-1 is newest move)
+        x = x + self.pos_emb[:, -L:, :].to(x.dtype)
+        cls = self.cls_token.to(x.dtype).expand(B, 1, -1)
+        seq = torch.cat([cls, x], dim=1)  # [B, L+1, H]
+
+        # Key padding mask: CLS token is always True so softmax never sees an all-False row
+        valid_tok = history_raw[..., 0] != 0  # [B, L] bool
+        cls_keep = torch.ones((B, 1), dtype=torch.bool, device=history_raw.device)
+        attn_mask = torch.cat([cls_keep, valid_tok], dim=1).unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L+1]
+
+        for blk in self.blocks:
+            seq = blk(seq, attn_mask)
+        h = self.out_norm(seq[:, 0, :])  # [B, H]
         has_hist = (history_lens > 0).to(h.dtype).unsqueeze(-1)
         return h * has_hist
 
@@ -60,9 +162,9 @@ class HistoryEncoder(nn.Module):
 class SeatActor(nn.Module):
     """Split-Encoder policy network for one relative seat (Landlord / Down / Across / Up).
 
-    Architecture (~2.6M params):
-      - StateBackbone (runs once per env): HistoryEncoder(GRU) + ResMLP -> z_s [B, 256]
-      - ActionHead (runs over ragged N actions): GPU 20B unpacker -> 2-layer MLP -> z_a [N, 256]
+    Architecture:
+      - StateBackbone (runs once per env): HistoryEncoder(GRU/Transformer) + ResMLP -> z_s [B, embed_dim]
+      - ActionHead (runs over ragged N actions): GPU 20B unpacker -> 2-layer MLP -> z_a [N, embed_dim]
         -> MLP_score(z_s[env_ids] * z_a, z_a) -> raw logit f_theta(s, a)
       - Log-Multiplicity Prior: logit_eff = f_theta(s, a) - tau * ln C_s(a.logic)
     """
@@ -75,9 +177,37 @@ class SeatActor(nn.Module):
         backbone_dim: int = 512,
         embed_dim: int = 256,
         num_res_blocks: int = 3,
+        history_arch: str = "gru",
+        history_layers: int = 1,
+        history_heads: int = 4,
+        max_history_window: int = 64,
+        history_slice_window: Optional[int] = None,
     ) -> None:
         super().__init__()
-        self.history_encoder = HistoryEncoder(hidden_dim=hist_dim)
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.model_config: Dict[str, Any] = {
+            "state_dim": state_dim,
+            "action_dim": action_dim,
+            "hist_dim": hist_dim,
+            "backbone_dim": backbone_dim,
+            "embed_dim": embed_dim,
+            "num_res_blocks": num_res_blocks,
+            "history_arch": history_arch,
+            "history_layers": history_layers,
+            "history_heads": history_heads,
+            "max_history_window": max_history_window,
+            "history_slice_window": history_slice_window,
+        }
+
+        self.history_encoder = HistoryEncoder(
+            hidden_dim=hist_dim,
+            arch=history_arch,
+            num_layers=history_layers,
+            num_heads=history_heads,
+            max_history_window=max_history_window,
+            slice_window=history_slice_window,
+        )
         self.state_in = nn.Sequential(
             nn.Linear(state_dim + hist_dim, backbone_dim),
             nn.LayerNorm(backbone_dim),
@@ -117,6 +247,8 @@ class SeatActor(nn.Module):
         history_raw: torch.Tensor,
         history_lens: torch.Tensor,
     ) -> torch.Tensor:
+        if state_feats.shape[-1] > self.state_dim:
+            state_feats = state_feats[..., : self.state_dim]
         h_hist = self.history_encoder(history_raw, history_lens)
         x = torch.cat([state_feats.to(h_hist.dtype), h_hist], dim=-1)
         x = self.state_in(x)

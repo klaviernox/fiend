@@ -7,13 +7,14 @@
 
 namespace fiend {
 
-constexpr int THERMO_DIM = 108;         // 13 * 8 + 2 * 2
-constexpr int STATE_FEAT_DIM = 802;     // Local observation for Actor
-constexpr int ORACLE_FEAT_DIM = 1126;   // STATE_FEAT_DIM + 3 * 108 (other 3 private hands)
-constexpr int BID_FEAT_DIM = 136;       // Bidding observation for BiddingNet
-constexpr int ACTION_BYTES = 20;        // sizeof(Action)
-constexpr int HISTORY_ENTRY_BYTES = 22; // [valid(1B), rel_player(1B), Action(20B)]
-constexpr int ACTION_FEAT_DIM = 236;    // Unpacked action feature dim (108 + 108 + 10 + 10)
+constexpr int THERMO_DIM = 108;          // 13 * 8 + 2 * 2
+constexpr int STATE_FEAT_DIM_V1 = 802;   // Legacy v1 prefix (preserved bit-for-bit)
+constexpr int STATE_FEAT_DIM = 886;      // 802 + 20 (4x5 rel bids) + 64 (4x8x2 pass negative info)
+constexpr int ORACLE_FEAT_DIM = 1210;    // STATE_FEAT_DIM + 3 * 108 (other 3 private hands)
+constexpr int BID_FEAT_DIM = 136;        // Bidding observation for BiddingNet
+constexpr int ACTION_BYTES = 20;         // sizeof(Action)
+constexpr int HISTORY_ENTRY_BYTES = 22;  // [valid(1B), rel_player(1B), Action(20B)]
+constexpr int ACTION_FEAT_DIM = 236;     // Unpacked action feature dim (108 + 108 + 10 + 10)
 
 static_assert(sizeof(Action) == ACTION_BYTES, "Action layout must stay 20 bytes");
 
