@@ -35,10 +35,12 @@ class DistillCollectConfig:
     close_hi: float = 0.80
     extreme_keep_prob: float = 0.15
     # Step-level high-leverage trigger
-    skip_threshold: float = 0.95
+    skip_threshold: float = 0.90
+    endgame_skip_threshold: float = 0.995
     midgame_lo: float = 0.12
     midgame_hi: float = 0.88
     endgame_card_threshold: int = 32
+    shard_size: int = 25_000
     # Teacher search settings (fast & accurate SH + exact 32-card Alpha-Beta)
     sh_stage1_top_k: int = 12
     sh_stage1_worlds: int = 12
@@ -65,15 +67,16 @@ class DistillTrainConfig:
     max_steps_per_minibatch: int = 256
     max_actions_per_minibatch: int = 49152
     val_frac: float = 0.08
-    # Teacher target construction over searched candidates C
-    midgame_temp: float = 0.04
-    endgame_temp: float = 0.02
-    prior_exponent: float = 0.25
+    # Teacher target construction over searched candidates C (exact AuxSearchV2 _combine_score alignment)
+    midgame_temp: float = 0.02
+    endgame_temp: float = 0.01
+    prior_exponent: float = 0.50
+    use_search_comb_target: bool = True
     # Regret weighting: w = min(regret_max_weight, 1.0 + regret_scale * max(0, max_q - q_greedy))
-    regret_scale: float = 15.0
-    regret_max_weight: float = 5.0
+    regret_scale: float = 20.0
+    regret_max_weight: float = 6.0
     # Regularizers
-    anchor_coef: float = 0.25
+    anchor_coef: float = 0.12
     aux_coef: float = 0.25
     seed: int = 5026
     device: str = "cuda"
@@ -95,6 +98,7 @@ class _SeatDistillAccumulator:
         self.cand_local_idx: List[np.ndarray] = []
         self.cand_ev: List[np.ndarray] = []
         self.cand_prior: List[np.ndarray] = []
+        self.cand_comb: List[np.ndarray] = []
         self.cand_counts: List[int] = []
         self.solved_frac: List[float] = []
         self.regret: List[float] = []
@@ -116,6 +120,7 @@ class _SeatDistillAccumulator:
         cand_local_idx: np.ndarray,
         cand_ev: np.ndarray,
         cand_prior: np.ndarray,
+        cand_comb: np.ndarray,
         solved_frac: float,
         regret: float,
         greedy_local: int,
@@ -132,6 +137,7 @@ class _SeatDistillAccumulator:
         self.cand_local_idx.append(cand_local_idx.astype(np.int32, copy=True))
         self.cand_ev.append(cand_ev.astype(np.float32, copy=True))
         self.cand_prior.append(cand_prior.astype(np.float32, copy=True))
+        self.cand_comb.append(cand_comb.astype(np.float32, copy=True))
         self.cand_counts.append(int(cand_local_idx.shape[0]))
         self.solved_frac.append(float(solved_frac))
         self.regret.append(float(regret))
@@ -162,6 +168,7 @@ class _SeatDistillAccumulator:
             "cand_local_idx": torch.from_numpy(np.concatenate(self.cand_local_idx, axis=0)),
             "cand_ev": torch.from_numpy(np.concatenate(self.cand_ev, axis=0)),
             "cand_prior": torch.from_numpy(np.concatenate(self.cand_prior, axis=0)),
+            "cand_comb": torch.from_numpy(np.concatenate(self.cand_comb, axis=0)),
             "cand_offsets": torch.from_numpy(c_off),
             "solved_frac": torch.tensor(self.solved_frac, dtype=torch.float32),
             "regret": torch.tensor(self.regret, dtype=torch.float32),
@@ -178,8 +185,13 @@ def collect_search_distill_dataset(
     bidder: Optional[BiddingNet] = None,
     belief_net: Optional[Any] = None,
     log_every: int = 2000,
-) -> Tuple[Dict[str, Any], Dict[str, float]]:
-    """Collect two-level filtered Search-to-Policy teacher dataset using AuxSearchV2."""
+    shard_dir: Optional[str | Path] = None,
+) -> Tuple[Any, Dict[str, float]]:
+    """Collect two-level filtered Search-to-Policy teacher dataset using AuxSearchV2.
+
+    If `shard_dir` is provided, flushes a compact `.pt` shard every `cfg.shard_size` samples
+    and returns `(List[Path], stats)` with bounded RAM; otherwise returns `(dataset_dict, stats)`.
+    """
     t0 = time.perf_counter()
     device = torch.device(cfg.device if (cfg.device != "cuda" or torch.cuda.is_available()) else "cpu")
     use_bf16 = cfg.use_bf16 and (device.type == "cuda")
@@ -239,7 +251,29 @@ def collect_search_distill_dataset(
 
     accumulators = [_SeatDistillAccumulator() for _ in range(4)]
     total_collected = 0
+    in_shard_collected = 0
+    shard_paths: List[Path] = []
+    shard_dir_path = Path(shard_dir) if shard_dir is not None else None
+    if shard_dir_path is not None:
+        shard_dir_path.mkdir(parents=True, exist_ok=True)
     next_log = log_every
+
+    def _flush_shard() -> None:
+        nonlocal accumulators, in_shard_collected
+        if shard_dir_path is None or in_shard_collected == 0:
+            return
+        sp = shard_dir_path / f"shard_{len(shard_paths):03d}.pt"
+        payload = {
+            "history_window": cfg.history_window,
+            "num_samples": in_shard_collected,
+            "seats": [acc.pack() for acc in accumulators],
+        }
+        torch.save(payload, sp)
+        shard_paths.append(sp)
+        mb = sp.stat().st_size / (1024 * 1024)
+        print(f"  [Shard] Flushed {sp.name} ({in_shard_collected} samples, {mb:.1f} MB)", flush=True)
+        accumulators = [_SeatDistillAccumulator() for _ in range(4)]
+        in_shard_collected = 0
 
     while total_collected < cfg.target_samples:
         actions = np.zeros(cfg.num_envs, dtype=np.int32)
@@ -362,7 +396,7 @@ def collect_search_distill_dataset(
                             continue
 
                         tot_rem = int(obs["hand_counts"][env_i].sum())
-                        in_eg = tot_rem <= cfg.endgame_card_threshold
+                        in_eg = (tot_rem <= cfg.endgame_card_threshold) and (top1_p < cfg.endgame_skip_threshold)
                         p_cur = p_cur_map.get(env_i, 0.5)
                         is_live_mid = (top1_p < cfg.skip_threshold) and (cfg.midgame_lo <= p_cur <= cfg.midgame_hi)
                         if in_eg or is_live_mid:
@@ -409,11 +443,16 @@ def collect_search_distill_dataset(
                         cand_idx_arr = np.array([x[0] for x in scored], dtype=np.int32)
                         cand_pr_arr = np.array([x[1] for x in scored], dtype=np.float32)
                         cand_ev_arr = np.array([x[2] for x in scored], dtype=np.float32)
+                        # Exact Search combine_score; clamp non-best candidates below best_comb so Stage-1 noise never outranks Stage-2 winner
+                        cand_comb_arr = np.array([x[3] for x in scored], dtype=np.float32)
+                        best_comb = float(cand_comb_arr[0])
+                        if len(cand_comb_arr) > 1:
+                            cand_comb_arr[1:] = np.minimum(cand_comb_arr[1:], best_comb - 1e-5)
 
                         ev_map = {x[0]: float(x[2]) for x in scored}
-                        max_ev = float(np.max(cand_ev_arr))
-                        greedy_ev = ev_map.get(greedy_idx, max_ev)
-                        regret = max(0.0, max_ev - greedy_ev)
+                        best_ev = float(scored[0][2])
+                        greedy_ev = ev_map.get(greedy_idx, best_ev)
+                        regret = max(0.0, best_ev - greedy_ev)
 
                         g0, g1 = int(obs["offsets"][env_i]), int(obs["offsets"][env_i + 1])
                         accumulators[seat].add(
@@ -427,12 +466,14 @@ def collect_search_distill_dataset(
                             cand_local_idx=cand_idx_arr,
                             cand_ev=cand_ev_arr,
                             cand_prior=cand_pr_arr,
+                            cand_comb=cand_comb_arr,
                             solved_frac=solved_frac,
                             regret=regret,
                             greedy_local=greedy_idx,
                             best_local=best_idx,
                         )
                         total_collected += 1
+                        in_shard_collected += 1
                         if best_idx != greedy_idx:
                             step_disagreements += 1
                         if used_eg:
@@ -444,9 +485,9 @@ def collect_search_distill_dataset(
                         if (
                             int(obs["history_lens"][env_i]) < cfg.early_stochastic_plies
                             and rng.random() < cfg.early_stochastic_prob
-                            and len(cand_ev_arr) >= 2
+                            and len(cand_comb_arr) >= 2
                         ):
-                            logits_step = (cand_ev_arr - max_ev) / max(1e-3, cfg.early_temp)
+                            logits_step = (cand_comb_arr - best_comb) / max(1e-3, cfg.early_temp)
                             logits_step = logits_step - np.max(logits_step)
                             ps = np.exp(logits_step)
                             ps = ps / np.sum(ps)
@@ -462,11 +503,13 @@ def collect_search_distill_dataset(
                                 f"Disagree={step_disagreements/total_collected*100:.1f}% "
                                 f"EG={step_endgames/total_collected*100:.1f}% "
                                 f"MeanRegret={regret_sum/total_collected:.4f} | "
-                                f"Deals kept={deals_kept_close}C+{deals_kept_extreme}E/{deals_total} "
-                                f"(Seats={[len(a) for a in accumulators]})",
+                                f"Deals kept={deals_kept_close}C+{deals_kept_extreme}E/{deals_total}",
                                 flush=True,
                             )
                             next_log += log_every
+
+                        if shard_dir_path is not None and in_shard_collected >= cfg.shard_size:
+                            _flush_shard()
 
         obs = venv.step(actions)
         # Reset deal filter flags for envs that just finished & auto-reset
@@ -492,6 +535,9 @@ def collect_search_distill_dataset(
         "deals_kept_close": float(deals_kept_close),
         "deals_kept_extreme": float(deals_kept_extreme),
     }
+    if shard_dir_path is not None:
+        _flush_shard()
+        return shard_paths, stats
     dataset = {
         "history_window": cfg.history_window,
         "stats": stats,
@@ -515,6 +561,7 @@ def _slice_seat_minibatch(
     cidx_all = sd["cand_local_idx"]
     cev_all = sd["cand_ev"]
     cpr_all = sd["cand_prior"]
+    ccomb_all = sd.get("cand_comb", None)
 
     raw_chunks = []
     gcnt_chunks = []
@@ -525,6 +572,7 @@ def _slice_seat_minibatch(
     c_env_chunks = []
     cev_chunks = []
     cpr_chunks = []
+    ccomb_chunks = []
 
     running_a = 0
     for b_pos, sample_i in enumerate(indices):
@@ -541,9 +589,11 @@ def _slice_seat_minibatch(
         c_env_chunks.append(torch.full((ccnt,), b_pos, dtype=torch.int64))
         cev_chunks.append(cev_all[c0:c1])
         cpr_chunks.append(cpr_all[c0:c1])
+        if ccomb_all is not None:
+            ccomb_chunks.append(ccomb_all[c0:c1])
         running_a += cnt
 
-    return {
+    out_mb = {
         "state_feats": sd["state_feats"][idx_t].to(device, dtype=torch.float32, non_blocking=True),
         "oracle_feats": sd["oracle_feats"][idx_t].to(device, dtype=torch.float32, non_blocking=True),
         "history_raw": sd["history_raw"][idx_t].to(device, non_blocking=True),
@@ -565,6 +615,9 @@ def _slice_seat_minibatch(
             device=device,
         ),
     }
+    if ccomb_all is not None:
+        out_mb["cand_comb"] = torch.cat(ccomb_chunks, dim=0).to(device, non_blocking=True)
+    return out_mb
 
 
 def _iter_action_budget_batches(
@@ -641,17 +694,30 @@ def _compute_distill_batch_losses(
     c_logits = logits[mb["cand_global_idx"]].to(torch.float32)
     c_log_p, _ = segmented_log_softmax(c_logits, c_env, B)
 
-    # Build smooth Boltzmann teacher target over C: pi_T(k) propto p_k^gamma * exp((q_k - max_q) / T_i)
+    # Build teacher target over C strictly aligned with AuxSearchV2._combine_score
+    is_eg_env = mb["solved_frac"] >= 0.8
     temps = torch.where(
-        mb["solved_frac"] >= 0.8,
+        is_eg_env,
         torch.full_like(mb["solved_frac"], cfg.endgame_temp),
         torch.full_like(mb["solved_frac"], cfg.midgame_temp),
     )
     t_per_c = temps[c_env]
-    teacher_scores = (
-        mb["cand_ev"] / t_per_c
-        + cfg.prior_exponent * torch.log(mb["cand_prior"].clamp(min=1e-4))
-    )
+    if cfg.use_search_comb_target and "cand_comb" in mb:
+        teacher_scores = mb["cand_comb"] / t_per_c
+    elif cfg.use_search_comb_target:
+        # Fallback for legacy shards without cand_comb: exact _combine_score formula
+        pw = torch.where(
+            is_eg_env,
+            torch.full_like(mb["solved_frac"], 0.002),
+            torch.full_like(mb["solved_frac"], 0.01),
+        )[c_env]
+        comb_est = mb["cand_ev"] + pw * torch.log(mb["cand_prior"].clamp(min=0.02))
+        teacher_scores = comb_est / t_per_c
+    else:
+        teacher_scores = (
+            mb["cand_ev"] / t_per_c
+            + cfg.prior_exponent * torch.log(mb["cand_prior"].clamp(min=1e-4))
+        )
     t_log_p, t_p = segmented_log_softmax(teacher_scores, c_env, B)
 
     kl_per_cand = t_p * (t_log_p - c_log_p)
@@ -671,7 +737,7 @@ def _compute_distill_batch_losses(
     total_loss = distill_loss + cfg.anchor_coef * anchor_loss + cfg.aux_coef * aux_loss
 
     with torch.no_grad():
-        # Vectorized: compare Search teacher's best_local logit against max logit per env
+        # Measure Top-1 agreement with Search teacher's best_local + expected Search EV over candidates C
         a_starts = mb["action_starts"]
         neg_inf = torch.full((B,), -1e9, dtype=torch.float32, device=logits.device)
         max_logit = neg_inf.scatter_reduce(0, mb["env_ids"], logits.to(torch.float32), reduce="amax", include_self=True)
@@ -679,12 +745,23 @@ def _compute_distill_batch_losses(
         best_logit = logits[best_global].to(torch.float32)
         agree_search = float((best_logit >= max_logit - 1e-6).to(torch.float32).mean().item())
 
+        # Expected EV under student's candidate distribution vs base prior's candidate distribution
+        c_p = torch.exp(c_log_p)
+        stu_ev = torch.zeros((B,), dtype=torch.float32, device=logits.device)
+        stu_ev.scatter_add_(0, c_env, c_p * mb["cand_ev"])
+        base_p_norm_den = torch.zeros((B,), dtype=torch.float32, device=logits.device)
+        base_p_norm_den.scatter_add_(0, c_env, mb["cand_prior"])
+        base_ev = torch.zeros((B,), dtype=torch.float32, device=logits.device)
+        base_ev.scatter_add_(0, c_env, (mb["cand_prior"] / base_p_norm_den[c_env].clamp(min=1e-6)) * mb["cand_ev"])
+        ev_gain = float((stu_ev - base_ev).mean().item())
+
     return total_loss, {
         "distill_kl": float(kl_per_env.mean().item()),
         "anchor_kl": float(anchor_loss.item()),
         "aux_nll_gain": float(aux_m["aux_nll_gain"]),
         "aux_bomb_f1": float(aux_m["aux_bomb_f1"]),
         "agree_search": agree_search,
+        "ev_gain": ev_gain,
     }
 
 
@@ -727,7 +804,14 @@ def train_search_distillation(
 
         def eval_split(split_idx: np.ndarray) -> Dict[str, float]:
             actor.eval()
-            m_sum = {"distill_kl": 0.0, "anchor_kl": 0.0, "aux_nll_gain": 0.0, "aux_bomb_f1": 0.0, "agree_search": 0.0}
+            m_sum = {
+                "distill_kl": 0.0,
+                "anchor_kl": 0.0,
+                "aux_nll_gain": 0.0,
+                "aux_bomb_f1": 0.0,
+                "agree_search": 0.0,
+                "ev_gain": 0.0,
+            }
             tot = 0
             with torch.no_grad():
                 for b_idx in _iter_action_budget_batches(
@@ -778,7 +862,8 @@ def train_search_distillation(
                 f"  [{SEAT_NAMES[seat]} ep {ep}/{cfg.epochs} | n_tr={len(tr_idx)} n_val={len(val_idx)}] "
                 f"val_KL={val_m['distill_kl']:.4f} (base {val_before['distill_kl']:.4f}) | "
                 f"agree={val_m['agree_search']*100:.1f}% (base {val_before['agree_search']*100:.1f}%) | "
-                f"anchor={val_m['anchor_kl']:.4f} | aux(g={val_m['aux_nll_gain']:+.3f}, bF1={val_m['aux_bomb_f1']:.2f})",
+                f"ev_gain={val_m['ev_gain']:+.4f} | anchor={val_m['anchor_kl']:.4f} | "
+                f"aux(g={val_m['aux_nll_gain']:+.3f}, bF1={val_m['aux_bomb_f1']:.2f})",
                 flush=True,
             )
 
@@ -789,6 +874,156 @@ def train_search_distillation(
         summary_metrics[f"{SEAT_NAMES[seat]}/val_kl_after"] = val_final["distill_kl"]
         summary_metrics[f"{SEAT_NAMES[seat]}/agree_before"] = val_before["agree_search"]
         summary_metrics[f"{SEAT_NAMES[seat]}/agree_after"] = val_final["agree_search"]
+        summary_metrics[f"{SEAT_NAMES[seat]}/ev_gain_after"] = val_final["ev_gain"]
+
+    summary_metrics["elapsed_sec"] = time.perf_counter() - t0
+    return summary_metrics
+
+
+def train_search_distillation_shards(
+    actors: List[SeatActor],
+    weighted_shards: List[Tuple[str | Path, float]],
+    cfg: DistillTrainConfig,
+) -> Dict[str, float]:
+    """Stream-train 4 SeatActors across multiple sharded `.pt` files with per-shard weights."""
+    device = torch.device(cfg.device if (cfg.device != "cuda" or torch.cuda.is_available()) else "cpu")
+    use_bf16 = cfg.use_bf16 and (device.type == "cuda")
+    amp_ctx = torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16)
+    rng = np.random.default_rng(cfg.seed)
+
+    ref_actors = [copy.deepcopy(a).to(device).eval() for a in actors]
+    for ra in ref_actors:
+        for p in ra.parameters():
+            p.requires_grad_(False)
+
+    shard_entries = [(Path(p), float(w)) for p, w in weighted_shards]
+    # Precompute deterministic per-shard train/val index splits & batch count estimate
+    split_meta: List[Dict[int, Tuple[np.ndarray, np.ndarray, int]]] = []
+    for s_idx, (sp, _) in enumerate(shard_entries):
+        d = torch.load(sp, map_location="cpu", weights_only=False)
+        s_rng = np.random.default_rng(cfg.seed + 9973 * (s_idx + 1))
+        per_seat: Dict[int, Tuple[np.ndarray, np.ndarray, int]] = {}
+        for seat in range(4):
+            sd = d["seats"][seat]
+            n = int(sd["num_samples"].item())
+            if n == 0:
+                per_seat[seat] = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), 0)
+                continue
+            perm = s_rng.permutation(n)
+            n_val = max(1, int(round(n * cfg.val_frac))) if n >= 20 else 0
+            val_idx = perm[:n_val]
+            tr_idx = perm[n_val:]
+            n_b = len(_iter_action_budget_batches(
+                tr_idx, sd["action_offsets"].numpy(), cfg.max_steps_per_minibatch, cfg.max_actions_per_minibatch
+            ))
+            per_seat[seat] = (tr_idx, val_idx, n_b)
+        split_meta.append(per_seat)
+        del d
+
+    summary_metrics: Dict[str, float] = {}
+    t0 = time.perf_counter()
+
+    for seat in range(4):
+        total_tr = sum(len(m[seat][0]) for m in split_meta)
+        total_val = sum(len(m[seat][1]) for m in split_meta)
+        if total_tr < 16:
+            print(f"[Distill {SEAT_NAMES[seat]}] Skipped (only {total_tr} train samples)", flush=True)
+            continue
+
+        actor = actors[seat].to(device)
+        ref_actor = ref_actors[seat]
+        opt = torch.optim.AdamW(actor.parameters(), lr=cfg.lr, eps=1e-5, weight_decay=cfg.weight_decay)
+
+        def eval_all_val() -> Dict[str, float]:
+            actor.eval()
+            m_sum = {
+                "distill_kl": 0.0,
+                "anchor_kl": 0.0,
+                "aux_nll_gain": 0.0,
+                "aux_bomb_f1": 0.0,
+                "agree_search": 0.0,
+                "ev_gain": 0.0,
+            }
+            tot = 0
+            with torch.no_grad():
+                for s_idx, (sp, _) in enumerate(shard_entries):
+                    val_idx = split_meta[s_idx][seat][1]
+                    if len(val_idx) == 0:
+                        continue
+                    d = torch.load(sp, map_location="cpu", weights_only=False)
+                    sd = d["seats"][seat]
+                    a_off = sd["action_offsets"].numpy()
+                    for b_idx in _iter_action_budget_batches(
+                        val_idx, a_off, cfg.max_steps_per_minibatch, cfg.max_actions_per_minibatch
+                    ):
+                        mb = _slice_seat_minibatch(sd, b_idx, device)
+                        _, bm = _compute_distill_batch_losses(actor, ref_actor, mb, cfg, amp_ctx)
+                        bs = len(b_idx)
+                        for k in m_sum:
+                            m_sum[k] += bm[k] * bs
+                        tot += bs
+                    del d
+            return {k: v / max(1, tot) for k, v in m_sum.items()}
+
+        val_before = eval_all_val()
+        best_val_kl = val_before["distill_kl"]
+        best_state = {k: v.detach().cpu().clone() for k, v in actor.state_dict().items()}
+
+        est_steps = max(1, cfg.epochs * sum(m[seat][2] for m in split_meta))
+        step_i = 0
+
+        for ep in range(1, cfg.epochs + 1):
+            actor.train()
+            shard_order = rng.permutation(len(shard_entries))
+            for s_idx_np in shard_order:
+                s_idx = int(s_idx_np)
+                sp, s_weight = shard_entries[s_idx]
+                tr_idx = split_meta[s_idx][seat][0]
+                if len(tr_idx) == 0:
+                    continue
+                d = torch.load(sp, map_location="cpu", weights_only=False)
+                sd = d["seats"][seat]
+                a_off = sd["action_offsets"].numpy()
+                tr_perm = rng.permutation(tr_idx)
+                batches = _iter_action_budget_batches(
+                    tr_perm, a_off, cfg.max_steps_per_minibatch, cfg.max_actions_per_minibatch
+                )
+                for b_idx in batches:
+                    prog = min(1.0, step_i / float(max(1, est_steps - 1)))
+                    lr_now = cfg.lr_end + 0.5 * (cfg.lr - cfg.lr_end) * (1.0 + float(np.cos(np.pi * prog)))
+                    for pg in opt.param_groups:
+                        pg["lr"] = lr_now * s_weight
+
+                    mb = _slice_seat_minibatch(sd, b_idx, device)
+                    opt.zero_grad(set_to_none=True)
+                    loss, _ = _compute_distill_batch_losses(actor, ref_actor, mb, cfg, amp_ctx)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(actor.parameters(), cfg.max_grad_norm)
+                    opt.step()
+                    step_i += 1
+                del d
+
+            val_m = eval_all_val()
+            if val_m["distill_kl"] < best_val_kl:
+                best_val_kl = val_m["distill_kl"]
+                best_state = {k: v.detach().cpu().clone() for k, v in actor.state_dict().items()}
+            print(
+                f"  [{SEAT_NAMES[seat]} ep {ep}/{cfg.epochs} | n_tr={total_tr} n_val={total_val} shards={len(shard_entries)}] "
+                f"val_KL={val_m['distill_kl']:.4f} (base {val_before['distill_kl']:.4f}) | "
+                f"agree={val_m['agree_search']*100:.1f}% (base {val_before['agree_search']*100:.1f}%) | "
+                f"ev_gain={val_m['ev_gain']:+.4f} | anchor={val_m['anchor_kl']:.4f} | "
+                f"aux(g={val_m['aux_nll_gain']:+.3f}, bF1={val_m['aux_bomb_f1']:.2f})",
+                flush=True,
+            )
+
+        actor.load_state_dict(best_state)
+        actor.eval()
+        val_final = eval_all_val()
+        summary_metrics[f"{SEAT_NAMES[seat]}/val_kl_before"] = val_before["distill_kl"]
+        summary_metrics[f"{SEAT_NAMES[seat]}/val_kl_after"] = val_final["distill_kl"]
+        summary_metrics[f"{SEAT_NAMES[seat]}/agree_before"] = val_before["agree_search"]
+        summary_metrics[f"{SEAT_NAMES[seat]}/agree_after"] = val_final["agree_search"]
+        summary_metrics[f"{SEAT_NAMES[seat]}/ev_gain_after"] = val_final["ev_gain"]
 
     summary_metrics["elapsed_sec"] = time.perf_counter() - t0
     return summary_metrics

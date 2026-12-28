@@ -9,10 +9,11 @@ from fiend.rl.distill import (
     DistillTrainConfig,
     collect_search_distill_dataset,
     train_search_distillation,
+    train_search_distillation_shards,
 )
 
 
-def test_search_distill_collect_and_train_smoke():
+def test_search_distill_collect_and_train_smoke(tmp_path):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     actors = [
         SeatActor(
@@ -40,6 +41,7 @@ def test_search_distill_collect_and_train_smoke():
 
     ccfg = DistillCollectConfig(
         target_samples=64,
+        shard_size=32,
         num_envs=8,
         num_threads=2,
         history_window=16,
@@ -47,6 +49,7 @@ def test_search_distill_collect_and_train_smoke():
         close_lo=0.0,
         close_hi=1.0,
         skip_threshold=0.999,
+        endgame_skip_threshold=1.0,
         midgame_lo=0.0,
         midgame_hi=1.0,
         sh_stage1_top_k=6,
@@ -59,10 +62,11 @@ def test_search_distill_collect_and_train_smoke():
         device=device,
         use_bf16=False,
     )
-    dataset, cstats = collect_search_distill_dataset(actors, critic, ccfg, log_every=1000)
+    shard_paths, cstats = collect_search_distill_dataset(
+        actors, critic, ccfg, log_every=1000, shard_dir=tmp_path / "shards"
+    )
     assert int(cstats["total_samples"]) == 64
-    total_packed = sum(int(sd["num_samples"].item()) for sd in dataset["seats"])
-    assert total_packed == 64
+    assert len(shard_paths) == 2
 
     tcfg = DistillTrainConfig(
         epochs=2,
@@ -75,9 +79,10 @@ def test_search_distill_collect_and_train_smoke():
         device=device,
         use_bf16=False,
     )
-    tmetrics = train_search_distillation(actors, dataset, tcfg)
+    tmetrics = train_search_distillation_shards(
+        actors, [(shard_paths[0], 1.0), (shard_paths[1], 1.5)], tcfg
+    )
     assert tmetrics["elapsed_sec"] >= 0.0
-    # Verify finite parameters after distillation update
     for a in actors:
         for p in a.parameters():
             assert torch.isfinite(p).all()
