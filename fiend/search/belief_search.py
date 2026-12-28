@@ -28,10 +28,12 @@ from fiend.models.ragged import segmented_log_softmax, segmented_sample
 class BeliefSearchConfig:
     top_k: int = 8                      # Max candidate root moves (when SH disabled)
     top_p: float = 0.98                 # Cumulative policy mass cutoff (keeps >= 2 candidates)
-    skip_threshold: float = 0.92        # Skip search if Top-1 policy prob >= skip_threshold
+    skip_threshold: float = 0.97        # Skip search if Top-1 policy prob >= skip_threshold
     num_worlds: int = 64                # Worlds per candidate (Stage 2 or uniform search)
     rollout_depth: int = 8              # Lookahead plies (Stage 2 or uniform search)
-    prior_weight: float = 0.02          # Mild log-prior tie-breaker weight
+    prior_weight: float = 0.01          # Mild mid-game log-prior tie-breaker weight
+    endgame_prior_weight: float = 0.002 # Pure tie-breaker weight when endgame solver solves >= 80% worlds
+    prior_prob_floor: float = 0.02      # Floor for log(p) so low-prior winning moves are never suppressed
     # Two-stage Successive Halving: wide fast sweep (Stage 1) -> deep low-variance finalists (Stage 2)
     use_successive_halving: bool = True
     sh_stage1_top_k: int = 12           # Max root candidates swept in Stage 1
@@ -256,6 +258,17 @@ class BeliefSearchEngine:
 
         return root_win_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
 
+    def _combine_score(self, ev: float, prior_prob: float, solved_frac: float) -> float:
+        """Combine search EV with bounded log-prior tie-breaker.
+
+        When the C++ Endgame Solver solves >= 80% of worlds exactly, shrink prior weight to
+        a pure tie-breaker so neural prior bias never overrides a higher exact endgame win rate.
+        """
+        cfg = self.cfg
+        w = cfg.endgame_prior_weight if solved_frac >= 0.8 else cfg.prior_weight
+        p_clamped = max(float(prior_prob), cfg.prior_prob_floor)
+        return float(ev) + w * float(np.log(p_clamped))
+
     def _select_and_evaluate_candidates(
         self,
         root_state: GameState,
@@ -300,7 +313,7 @@ class BeliefSearchEngine:
                     idx,
                     float(probs[idx]),
                     float(s1_evs[k]),
-                    float(s1_evs[k]) + cfg.prior_weight * float(np.log(max(float(probs[idx]), 1e-6))),
+                    self._combine_score(float(s1_evs[k]), float(probs[idx]), s1_sf),
                 )
                 for k, idx in enumerate(cand_indices)
             ]
@@ -325,10 +338,12 @@ class BeliefSearchEngine:
             finalist_map = {idx: float(s2_evs[k]) for k, idx in enumerate(finalists)}
             scored = []
             for idx, pr, ev1, _ in s1_scored:
-                ev = finalist_map.get(idx, ev1)
-                comb = ev + cfg.prior_weight * float(np.log(max(pr, 1e-6)))
+                is_fin = idx in finalist_map
+                ev = finalist_map[idx] if is_fin else ev1
+                sf_use = s2_sf if is_fin else s1_sf
+                comb = self._combine_score(ev, pr, sf_use)
                 # Keep finalists ranked ahead of eliminated Stage-1 moves unless tie
-                scored.append((idx, pr, ev, comb, idx in finalist_map))
+                scored.append((idx, pr, ev, comb, is_fin))
             scored.sort(key=lambda x: (not x[4], -x[3]))
             out_scored = [(idx, pr, ev, comb) for (idx, pr, ev, comb, _) in scored]
             return out_scored[0][0], out_scored, (s1_eg or s2_eg), max(s1_sf, s2_sf)
@@ -347,7 +362,7 @@ class BeliefSearchEngine:
                 idx,
                 float(probs[idx]),
                 float(search_evs[k]),
-                float(search_evs[k]) + cfg.prior_weight * float(np.log(max(float(probs[idx]), 1e-6))),
+                self._combine_score(float(search_evs[k]), float(probs[idx]), solved_frac),
             )
             for k, idx in enumerate(cand_indices)
         ]

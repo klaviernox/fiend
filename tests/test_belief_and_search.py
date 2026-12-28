@@ -256,3 +256,20 @@ def test_successive_halving_search_smoke():
     assert res.used_search
     assert 0 <= res.best_action_idx < len(acts)
     assert len(res.candidates) >= 3
+
+
+def test_endgame_prior_never_overrides_higher_exact_win_rate():
+    actors = [SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1).eval() for _ in range(4)]
+    critic = OracleCritic(hist_dim=32, backbone_dim=64, num_res_blocks=1).eval()
+    eng = BeliefSearchEngine(actors, critic, cfg=BeliefSearchConfig(use_bf16=False), device="cpu")
+
+    # Exact endgame (solved_frac=1.0): low-prior move (p=1e-4) with +9.4% higher EV MUST beat high-prior move (p=0.999)
+    s_high_prior = eng._combine_score(ev=0.734, prior_prob=0.999, solved_frac=1.0)
+    s_better_ev = eng._combine_score(ev=0.828, prior_prob=1e-4, solved_frac=1.0)
+    assert s_better_ev > s_high_prior, f"Expected {s_better_ev:.4f} > {s_high_prior:.4f}"
+
+    # Exact tie in endgame still breaks cleanly toward higher prior
+    assert eng._combine_score(0.95, 0.90, 1.0) > eng._combine_score(0.95, 0.05, 1.0)
+
+    # Mid-game (solved_frac=0.0): +5% EV dark-horse move (p=1e-4) beats overconfident prior (p=0.999)
+    assert eng._combine_score(0.65, 1e-4, 0.0) > eng._combine_score(0.60, 0.999, 0.0)
