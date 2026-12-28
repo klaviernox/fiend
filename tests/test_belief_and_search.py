@@ -273,3 +273,41 @@ def test_endgame_prior_never_overrides_higher_exact_win_rate():
 
     # Mid-game (solved_frac=0.0): +5% EV dark-horse move (p=1e-4) beats overconfident prior (p=0.999)
     assert eng._combine_score(0.65, 1e-4, 0.0) > eng._combine_score(0.60, 0.999, 0.0)
+
+
+def test_search_reuses_actor_aux_belief_head():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    actors = [
+        SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1, use_aux_belief=True).to(device).eval()
+        for _ in range(4)
+    ]
+    critic = OracleCritic(hist_dim=32, backbone_dim=64, num_res_blocks=1).to(device).eval()
+
+    cfg = BeliefSearchConfig(
+        use_successive_halving=False,
+        top_k=4,
+        num_worlds=4,
+        rollout_depth=2,
+        skip_threshold=0.999,
+        use_endgame_solver=False,
+        use_actor_aux_belief=True,
+        history_window=16,
+        num_threads=2,
+        use_bf16=False,
+    )
+    bot = BeliefSearchBot(actors, critic, belief_net=None, cfg=cfg, device=device, name="AuxSearch")
+    st = GameState()
+    st.reset(404, BiddingMode.RANDOM)
+    acts = st.legal_actions()
+    res = bot.engine.search_state(st, acts)
+    assert res.used_search
+    assert 0 <= res.best_action_idx < len(acts)
+
+    # Also test batched BeliefSearchBot.select_actions path
+    from fiend import VecEnv
+    venv = VecEnv(4, seed=405, num_threads=2, history_window=16, include_oracle=False, mode=BiddingMode.RANDOM)
+    obs = venv.reset()
+    obs["_vec_env"] = venv
+    chosen = bot.select_actions(obs, np.arange(4, dtype=np.int64))
+    assert chosen.shape == (4,)
+    assert "avg_search=" in bot.stats_summary()

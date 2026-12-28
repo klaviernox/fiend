@@ -279,6 +279,31 @@ class SeatActor(nn.Module):
     ) -> torch.Tensor:
         return self.state_out(self.encode_backbone(state_feats, history_raw, history_lens))  # [B, embed_dim]
 
+    @torch.no_grad()
+    def predict_aux_ownership_probs(self, backbone_h: torch.Tensor) -> torch.Tensor:
+        """Predict [B, 15, 3] float32 opponent ownership probabilities from precomputed backbone_h."""
+        assert self.use_aux_belief, "predict_aux_ownership_probs requires use_aux_belief=True"
+        h = self.aux_norm(backbone_h)
+        own_logits = self.aux_own_head(h).view(-1, 15, 3).to(torch.float32)
+        return F.softmax(own_logits, dim=-1)
+
+    def forward_with_backbone(
+        self,
+        state_feats: torch.Tensor,
+        history_raw: torch.Tensor,
+        history_lens: torch.Tensor,
+        raw_actions: torch.Tensor,
+        hands: torch.Tensor,
+        env_ids: torch.Tensor,
+        action_group_counts: torch.Tensor,
+        prior_tau: float = 0.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass policy logits + shared backbone hidden state [B, backbone_dim]."""
+        backbone_h = self.encode_backbone(state_feats, history_raw, history_lens)
+        z_s = self.state_out(backbone_h)
+        logits = self.score_actions(z_s, raw_actions, hands, env_ids, action_group_counts, prior_tau=prior_tau)
+        return logits, backbone_h
+
     def compute_aux_belief_loss(
         self,
         backbone_h: torch.Tensor,

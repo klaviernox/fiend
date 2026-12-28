@@ -45,6 +45,7 @@ class BeliefSearchConfig:
     endgame_card_threshold: int = 32    # Trigger endgame solver when total cards across 4 players <= threshold
     endgame_max_nodes: int = 120000     # Per-world node budget for C++ endgame solver
     endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver
+    use_actor_aux_belief: bool = True   # Reuse SeatActor's built-in aux_own_head when no external BeliefNet is passed
     history_window: int = 64
     num_threads: int = 12
     use_bf16: bool = True
@@ -128,6 +129,17 @@ class BeliefSearchEngine:
         self.searched_decisions = 0
         self.endgame_decisions = 0
         self.total_search_ms = 0.0
+
+    def stats_summary(self) -> str:
+        trig = 100.0 * self.searched_decisions / max(1, self.total_decisions)
+        eg = 100.0 * self.endgame_decisions / max(1, self.total_decisions)
+        avg_s = self.total_search_ms / max(1, self.searched_decisions)
+        avg_all = self.total_search_ms / max(1, self.total_decisions)
+        return (
+            f"decisions={self.total_decisions} searched={self.searched_decisions} ({trig:.1f}%) "
+            f"endgame={self.endgame_decisions} ({eg:.1f}%) "
+            f"avg_search={avg_s:.2f}ms avg_all={avg_all:.2f}ms"
+        )
 
     @torch.no_grad()
     def _evaluate_worlds_batched(
@@ -413,8 +425,20 @@ class BeliefSearchEngine:
         env_ids_t = torch.zeros((n,), dtype=torch.int64, device=self.device)
         gcnts_t = torch.from_numpy(gcnts).to(self.device)
 
+        actor = self.actors[rel_seat]
+        use_aux = (
+            self.belief_net is None
+            and self.cfg.use_actor_aux_belief
+            and bool(getattr(actor, "use_aux_belief", False))
+        )
+        backbone_h: Optional[torch.Tensor] = None
         with amp_ctx:
-            logits = self.actors[rel_seat](sf_t, hr_t, hl_t, raw_t, hand_t, env_ids_t, gcnts_t, prior_tau=0.0)
+            if use_aux:
+                logits, backbone_h = actor.forward_with_backbone(
+                    sf_t, hr_t, hl_t, raw_t, hand_t, env_ids_t, gcnts_t, prior_tau=0.0
+                )
+            else:
+                logits = actor(sf_t, hr_t, hl_t, raw_t, hand_t, env_ids_t, gcnts_t, prior_tau=0.0)
             _, probs_t = segmented_log_softmax(logits, env_ids_t, 1)
             probs = probs_t.cpu().numpy()
 
@@ -437,11 +461,19 @@ class BeliefSearchEngine:
                     candidates=[(top1_idx, top1_prob, top1_prob, top1_prob)],
                 )
 
-            # Query BeliefNet posterior if provided
+            # Query external BeliefNet posterior or reuse SeatActor's built-in aux_own_head (0 extra backbone cost!)
             own_probs_np: Optional[np.ndarray] = None
             if self.belief_net is not None:
                 own_probs_np = (
                     self.belief_net.predict_ownership_probs(sf_t, hr_t, hl_t)
+                    .squeeze(0)
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32, copy=False)
+                )
+            elif use_aux and backbone_h is not None:
+                own_probs_np = (
+                    actor.predict_aux_ownership_probs(backbone_h)
                     .squeeze(0)
                     .cpu()
                     .numpy()
@@ -485,6 +517,12 @@ class BeliefSearchBot(BaseBot):
         self.use_bf16 = self.engine.use_bf16
         self.name = name
 
+    def reset_stats(self) -> None:
+        self.engine.reset_stats()
+
+    def stats_summary(self) -> str:
+        return self.engine.stats_summary()
+
     @torch.no_grad()
     def select_actions(self, obs: Dict[str, np.ndarray], env_indices: np.ndarray) -> np.ndarray:
         out = np.zeros(len(env_indices), dtype=np.int32)
@@ -504,21 +542,40 @@ class BeliefSearchBot(BaseBot):
                 s_envs = env_indices[local_mask]
                 local_positions = np.flatnonzero(local_mask)
                 sb = slice_ragged_obs_to_device(obs, s_envs, self.device, include_groups=False)
-                logits = self.engine.actors[seat](
-                    sb["state_feats"],
-                    sb["history_raw"],
-                    sb["history_lens"],
-                    sb["raw_actions"],
-                    sb["hands"],
-                    sb["env_ids"],
-                    sb["action_group_counts"],
-                    prior_tau=0.0,
+                actor = self.engine.actors[seat]
+                use_aux = (
+                    self.engine.belief_net is None
+                    and self.engine.cfg.use_actor_aux_belief
+                    and bool(getattr(actor, "use_aux_belief", False))
                 )
+                backbone_h: Optional[torch.Tensor] = None
+                if use_aux:
+                    logits, backbone_h = actor.forward_with_backbone(
+                        sb["state_feats"],
+                        sb["history_raw"],
+                        sb["history_lens"],
+                        sb["raw_actions"],
+                        sb["hands"],
+                        sb["env_ids"],
+                        sb["action_group_counts"],
+                        prior_tau=0.0,
+                    )
+                else:
+                    logits = actor(
+                        sb["state_feats"],
+                        sb["history_raw"],
+                        sb["history_lens"],
+                        sb["raw_actions"],
+                        sb["hands"],
+                        sb["env_ids"],
+                        sb["action_group_counts"],
+                        prior_tau=0.0,
+                    )
                 _, probs_t = segmented_log_softmax(logits, sb["env_ids"], len(s_envs))
                 probs_np = probs_t.cpu().numpy()
                 offsets_s = sb["offsets"].cpu().numpy()
 
-                # Batch BeliefNet for all envs in this seat if needed
+                # Batch BeliefNet (or zero-extra-backbone SeatActor aux_own_head) for uncertain/endgame envs
                 own_probs_batch: Optional[np.ndarray] = None
                 need_search_local = []
                 for j, env_i_np in enumerate(s_envs):
@@ -558,6 +615,14 @@ class BeliefSearchBot(BaseBot):
                             sb["history_raw"][sub_idx],
                             sb["history_lens"][sub_idx],
                         )
+                        .cpu()
+                        .numpy()
+                        .astype(np.float32, copy=False)
+                    )
+                elif use_aux and backbone_h is not None:
+                    sub_idx = torch.tensor([item[0] for item in need_search_local], dtype=torch.long, device=self.device)
+                    own_probs_batch = (
+                        actor.predict_aux_ownership_probs(backbone_h[sub_idx])
                         .cpu()
                         .numpy()
                         .astype(np.float32, copy=False)
