@@ -226,3 +226,33 @@ def test_rollout_batch_bottom_card_hard_constraint():
             assert int(wst.hands[ll][r]) + int(wst.played_cards[ll][r]) >= int(st.bottom_cards[r]), (
                 f"World {w} violated bottom-card hard constraint on rank {r}"
             )
+
+
+def test_successive_halving_search_smoke():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    actors = [SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1).to(device).eval() for _ in range(4)]
+    critic = OracleCritic(hist_dim=32, backbone_dim=64, num_res_blocks=1).to(device).eval()
+    belief = BeliefNet(hist_dim=32, backbone_dim=64, num_res_blocks=1).to(device).eval()
+
+    cfg = BeliefSearchConfig(
+        use_successive_halving=True,
+        sh_stage1_top_k=8,
+        sh_stage1_worlds=4,
+        sh_stage1_depth=2,
+        sh_stage2_top_k=2,
+        num_worlds=8,
+        rollout_depth=3,
+        skip_threshold=0.999,
+        use_endgame_solver=False,
+        history_window=16,
+        num_threads=2,
+        use_bf16=False,
+    )
+    engine = BeliefSearchEngine(actors, critic, belief_net=belief, cfg=cfg, device=device)
+    st = GameState()
+    st.reset(303, BiddingMode.RANDOM)
+    acts = st.legal_actions()
+    res = engine.search_state(st, acts)
+    assert res.used_search
+    assert 0 <= res.best_action_idx < len(acts)
+    assert len(res.candidates) >= 3

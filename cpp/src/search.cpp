@@ -127,7 +127,20 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     return x ^ (x >> 31);
 }
 
-inline uint64_t hash_endgame_state(const GameState& st) noexcept {
+// Compact 72-byte POD state for zero-allocation Alpha-Beta endgame solving
+// (avoids copying GameState::history std::vector on every tree node).
+struct EndgameBoard {
+    std::array<CardCount, NUM_PLAYERS> hands{};
+    Move last_move{};
+    int8_t landlord = 0;
+    int8_t current_player = 0;
+    int8_t last_player = -1;
+    int8_t pass_count = 0;
+    bool done = false;
+    WinnerTeam winner_team = WinnerTeam::NONE;
+};
+
+inline uint64_t hash_endgame_board(const EndgameBoard& st) noexcept {
     uint64_t h = splitmix64(pack_phys_key(st.hands[0]) ^ 0x1111ULL);
     h ^= splitmix64(pack_phys_key(st.hands[1]) ^ 0x22222222ULL);
     h ^= splitmix64(pack_phys_key(st.hands[2]) ^ 0x333333333333ULL);
@@ -142,19 +155,29 @@ inline uint64_t hash_endgame_state(const GameState& st) noexcept {
     return h;
 }
 
+inline uint32_t pack_move_sig(const Action& a) noexcept {
+    return (static_cast<uint32_t>(a.logic.type) << 16) |
+           (static_cast<uint32_t>(a.logic.rank) << 8) |
+           static_cast<uint32_t>(a.logic.length);
+}
+
 struct TTEntry {
     uint64_t key = 0;
     uint32_t stamp = 0;
-    int8_t value = 0;  // +1 = LL wins, -1 = Peasants win
-    uint8_t flag = 0;  // 1=EXACT, 2=LOWER, 3=UPPER
+    uint32_t best_sig = 0;  // Best refutation move signature for move ordering
+    int8_t value = 0;       // +1 = LL wins, -1 = Peasants win
+    uint8_t flag = 0;       // 1=EXACT, 2=LOWER, 3=UPPER
 };
 
 class EndgameSearcher {
 public:
-    static constexpr size_t TT_SIZE = 1 << 16;  // 65,536 entries (~1 MB)
+    static constexpr size_t TT_SIZE = 1 << 17;  // 131,072 entries (~2.5 MB)
     static constexpr size_t TT_MASK = TT_SIZE - 1;
+    static constexpr int MAX_PLY = 64;
 
-    EndgameSearcher() : tt_(TT_SIZE) {}
+    EndgameSearcher() : tt_(TT_SIZE) {
+        for (auto& v : ply_acts_) v.reserve(256);
+    }
 
     EndgameSolveResult solve(const GameState& root, int max_nodes, int max_vol_wild) {
         EndgameSolveResult res{};
@@ -171,16 +194,32 @@ public:
             for (auto& e : tt_) e.stamp = 0;
             stamp_ = 1;
         }
+        for (int d = 0; d < MAX_PLY; ++d) {
+            killers_[d][0] = 0;
+            killers_[d][1] = 0;
+        }
+        for (int t = 0; t < 10; ++t) {
+            for (int r = 0; r < NUM_RANKS; ++r) {
+                hist_score_[t][r] = 0;
+            }
+        }
 
-        GameState work = root;
-        // Root search with move tracking
+        EndgameBoard work{};
+        work.hands = root.hands;
+        work.last_move = root.last_move;
+        work.landlord = root.landlord;
+        work.current_player = root.current_player;
+        work.last_player = root.last_player;
+        work.pass_count = root.pass_count;
+        work.done = root.done;
+        work.winner_team = root.winner_team;
+
         const int p = work.current_player;
         const bool is_ll = (p == work.landlord);
         const int hand_tot = total_cards(work.hands[p]);
 
-        std::vector<Action> acts;
+        auto& acts = ply_acts_[0];
         generate_legal_actions(work.hands[p], work.last_move, acts, scratch_, max_vol_wild_);
-        order_moves(acts, work, hand_tot);
 
         // Instant 1-move win check
         for (const auto& a : acts) {
@@ -193,15 +232,17 @@ public:
             }
         }
 
+        order_moves(acts, work, hand_tot, /*tt_sig=*/0, /*ply=*/0);
+
         int alpha = -1;
         int beta = 1;
         int best_val = is_ll ? -2 : 2;
         bool has_unknown = false;
 
         for (const auto& a : acts) {
-            GameState child = work;
+            EndgameBoard child = work;
             apply_move_fast(child, a);
-            int val = alphabeta(child, alpha, beta);
+            int val = alphabeta(child, alpha, beta, 1);
             if (aborted_) {
                 res.outcome = 0;
                 res.nodes = nodes_;
@@ -242,14 +283,17 @@ public:
 
 private:
     std::vector<TTEntry> tt_;
+    std::array<std::vector<Action>, MAX_PLY> ply_acts_;
+    std::array<std::array<uint32_t, 2>, MAX_PLY> killers_{};
+    int32_t hist_score_[10][NUM_RANKS]{};
     MoveGenScratch scratch_;
     uint32_t stamp_ = 0;
-    int max_nodes_ = 100000;
+    int max_nodes_ = 120000;
     int max_vol_wild_ = 1;
     int nodes_ = 0;
     bool aborted_ = false;
 
-    static inline void apply_move_fast(GameState& st, const Action& a) noexcept {
+    static inline void apply_move_fast(EndgameBoard& st, const Action& a) noexcept {
         const int8_t p = st.current_player;
         if (a.logic.is_pass()) {
             ++st.pass_count;
@@ -270,7 +314,6 @@ private:
         }
         if (rem == 0) {
             st.done = true;
-            st.winner_player = p;
             st.winner_team = (p == st.landlord) ? WinnerTeam::LANDLORD : WinnerTeam::PEASANTS;
             return;
         }
@@ -280,19 +323,59 @@ private:
         st.current_player = static_cast<int8_t>((p + 1) % NUM_PLAYERS);
     }
 
-    static inline void order_moves(std::vector<Action>& acts, const GameState& st, int hand_tot) {
+    inline void record_cutoff(const Action& a, int ply) noexcept {
+        const uint32_t sig = pack_move_sig(a);
+        if (ply < MAX_PLY && sig != killers_[ply][0]) {
+            killers_[ply][1] = killers_[ply][0];
+            killers_[ply][0] = sig;
+        }
+        const int mt = static_cast<int>(a.logic.type);
+        const int rk = static_cast<int>(a.logic.rank);
+        if (mt >= 0 && mt < 10 && rk >= 0 && rk < NUM_RANKS) {
+            hist_score_[mt][rk] = std::min(hist_score_[mt][rk] + 64, 8192);
+        }
+    }
+
+    inline void order_moves(
+        std::vector<Action>& acts,
+        const EndgameBoard& st,
+        int hand_tot,
+        uint32_t tt_sig,
+        int ply) const {
         const bool is_tm = (st.current_player != st.landlord) &&
                            (st.last_player >= 0) &&
                            (st.last_player != st.landlord);
+        const int tm_rem = is_tm ? total_cards(st.hands[st.last_player]) : 99;
+        const bool enemy_low = (!is_tm) && (st.last_player >= 0) && (total_cards(st.hands[st.last_player]) <= 4);
+        const uint32_t k0 = (ply < MAX_PLY) ? killers_[ply][0] : 0;
+        const uint32_t k1 = (ply < MAX_PLY) ? killers_[ply][1] : 0;
+
         auto score = [&](const Action& a) -> int {
-            if (!a.logic.is_pass() && a.total == hand_tot) return 10000;
-            if (a.logic.is_pass()) return is_tm ? 500 : -500;
-            int s = static_cast<int>(a.total) * 20;
-            if (a.logic.type == MoveType::BOMB || a.logic.type == MoveType::JOKER_BOMB) {
-                s += (st.last_move.is_pass() ? -100 : 120);
+            if (!a.logic.is_pass() && a.total == hand_tot) return 100000;
+            const uint32_t sig = pack_move_sig(a);
+            int s = 0;
+            if (tt_sig != 0 && sig == tt_sig) s += 50000;
+            else if (k0 != 0 && sig == k0) s += 20000;
+            else if (k1 != 0 && sig == k1) s += 15000;
+
+            if (a.logic.is_pass()) {
+                if (is_tm) return s + (tm_rem <= 4 ? 5000 : 600);
+                return s - 500;
             }
-            s -= static_cast<int>(a.logic.pad) * 40;  // prefer e=0 over e>0
+            s += static_cast<int>(a.total) * 25;
+            if (a.logic.type == MoveType::BOMB || a.logic.type == MoveType::JOKER_BOMB) {
+                if (st.last_move.is_pass()) s -= 120;
+                else s += (enemy_low ? 3000 : 180);
+            } else if (enemy_low) {
+                s += static_cast<int>(a.logic.rank) * 15;
+            }
+            s -= static_cast<int>(a.logic.pad) * 45;
             s -= static_cast<int>(wild_count(a.phys)) * 12;
+            const int mt = static_cast<int>(a.logic.type);
+            const int rk = static_cast<int>(a.logic.rank);
+            if (mt >= 0 && mt < 10 && rk >= 0 && rk < NUM_RANKS) {
+                s += (hist_score_[mt][rk] >> 3);
+            }
             return s;
         };
         std::sort(acts.begin(), acts.end(), [&](const Action& a, const Action& b) {
@@ -300,11 +383,13 @@ private:
         });
     }
 
-    int alphabeta(GameState& st, int alpha, int beta) {
+    int alphabeta(EndgameBoard& st, int alpha, int beta, int ply) {
         if (aborted_) return 0;
 
+        std::vector<Action> fallback_acts;
+        std::vector<Action>& acts = (ply < MAX_PLY) ? ply_acts_[ply] : fallback_acts;
+
         // Auto-advance forced single-action turns without spending TT/branching overhead
-        std::vector<Action> acts;
         while (!st.done) {
             generate_legal_actions(st.hands[st.current_player], st.last_move, acts, scratch_, max_vol_wild_);
             if (acts.size() == 1) {
@@ -335,39 +420,56 @@ private:
         }
 
         // Transposition Table probe
-        const uint64_t key = hash_endgame_state(st);
+        const uint64_t key = hash_endgame_board(st);
         TTEntry& entry = tt_[key & TT_MASK];
+        uint32_t tt_sig = 0;
         if (entry.stamp == stamp_ && entry.key == key) {
+            tt_sig = entry.best_sig;
             if (entry.flag == 1) return entry.value;
             if (entry.flag == 2 && entry.value >= beta) return entry.value;
             if (entry.flag == 3 && entry.value <= alpha) return entry.value;
         }
 
-        order_moves(acts, st, hand_tot);
+        order_moves(acts, st, hand_tot, tt_sig, ply);
 
         int orig_alpha = alpha;
         int orig_beta = beta;
         int best = is_ll ? -1 : 1;
+        uint32_t best_sig = 0;
 
-        for (const auto& a : acts) {
-            GameState child = st;
+        for (size_t i = 0; i < acts.size(); ++i) {
+            const Action a = acts[i];  // copy 20B before recursive call may reuse fallback
+            EndgameBoard child = st;
             apply_move_fast(child, a);
-            int val = alphabeta(child, alpha, beta);
+            int val = alphabeta(child, alpha, beta, ply + 1);
             if (aborted_) return 0;
 
             if (is_ll) {
-                if (val > best) best = val;
+                if (val > best) {
+                    best = val;
+                    best_sig = pack_move_sig(a);
+                }
                 if (best > alpha) alpha = best;
-                if (alpha >= beta) break;  // beta cutoff (+1 found for Landlord)
+                if (alpha >= beta) {
+                    record_cutoff(a, ply);
+                    break;
+                }
             } else {
-                if (val < best) best = val;
+                if (val < best) {
+                    best = val;
+                    best_sig = pack_move_sig(a);
+                }
                 if (best < beta) beta = best;
-                if (alpha >= beta) break;  // alpha cutoff (-1 found for Peasants)
+                if (alpha >= beta) {
+                    record_cutoff(a, ply);
+                    break;
+                }
             }
         }
 
         entry.key = key;
         entry.stamp = stamp_;
+        entry.best_sig = best_sig;
         entry.value = static_cast<int8_t>(best);
         if (best <= orig_alpha) {
             entry.flag = 3;  // UPPER

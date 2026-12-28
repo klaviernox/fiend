@@ -27,8 +27,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--play-ckpt",
         type=str,
-        default=str(_REPO_ROOT / "checkpoints" / "bid_joint_v2" / "best_joint.pt"),
+        default=str(_REPO_ROOT / "checkpoints" / "fiend_v2" / "latest.pt"),
         help="Checkpoint containing 4 SeatActors (and optionally BiddingNet)",
+    )
+    p.add_argument(
+        "--bidder-ckpt",
+        type=str,
+        default="",
+        help="Optional separate checkpoint providing BiddingNet when play-ckpt has no bidder",
     )
     p.add_argument("--mode", type=str, default="standard", choices=["random", "standard"])
     p.add_argument("--num-envs", type=int, default=512)
@@ -193,6 +199,9 @@ def main() -> None:
     bundle = load_checkpoint_bundle(args.play_ckpt, device=device)
     actors = bundle.actors
     bidder_net = bundle.bidder
+    if bidder_net is None and args.bidder_ckpt and Path(args.bidder_ckpt).exists():
+        b_bundle = load_checkpoint_bundle(args.bidder_ckpt, device=device)
+        bidder_net = b_bundle.bidder
     heur_bidder = HeuristicBidder()
 
     mode = BiddingMode.STANDARD if args.mode == "standard" else BiddingMode.RANDOM

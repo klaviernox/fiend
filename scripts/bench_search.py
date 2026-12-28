@@ -22,12 +22,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--play-ckpt",
         type=str,
+        default=str(_REPO_ROOT / "checkpoints" / "fiend_v2" / "latest.pt"),
+    )
+    p.add_argument(
+        "--bidder-ckpt",
+        type=str,
         default=str(_REPO_ROOT / "checkpoints" / "bid_joint_v2" / "best_joint.pt"),
+        help="Fallback BiddingNet checkpoint when play-ckpt has no bidder (for mode=standard)",
     )
     p.add_argument(
         "--belief-ckpt",
         type=str,
-        default=str(_REPO_ROOT / "checkpoints" / "belief_v1" / "best_belief.pt"),
+        default=str(_REPO_ROOT / "checkpoints" / "belief_v2" / "best_belief.pt"),
     )
     p.add_argument("--mode", type=str, default="random", choices=["random", "standard"])
     p.add_argument("--num-deals", type=int, default=200)
@@ -38,13 +44,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-threshold", type=float, default=0.92)
     p.add_argument("--num-worlds", type=int, default=64)
     p.add_argument("--rollout-depth", type=int, default=8)
+    p.add_argument("--no-sh", action="store_true", help="Disable Two-Stage Successive Halving")
+    p.add_argument("--sh-stage1-k", type=int, default=12)
+    p.add_argument("--sh-stage1-w", type=int, default=16)
+    p.add_argument("--sh-stage1-d", type=int, default=4)
+    p.add_argument("--sh-stage2-k", type=int, default=3)
     p.add_argument("--prior-weight", type=float, default=0.02)
-    p.add_argument("--endgame-threshold", type=int, default=28)
-    p.add_argument("--endgame-max-nodes", type=int, default=80000)
+    p.add_argument("--endgame-threshold", type=int, default=32)
+    p.add_argument("--endgame-max-nodes", type=int, default=120000)
     p.add_argument("--no-endgame", action="store_true")
     p.add_argument("--no-belief", action="store_true", help="Ablation: use uniform determinizer instead of BeliefNet")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on search actors & critic")
-    p.add_argument("--history-window", type=int, default=24)
+    p.add_argument("--history-window", type=int, default=64)
+    p.add_argument("--anchor-elo", type=float, default=1426.8)
     p.add_argument("--num-threads", type=int, default=12)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--no-bf16", action="store_true")
@@ -64,6 +76,8 @@ def main() -> None:
 
     belief_path = None if args.no_belief else args.belief_ckpt
     actors, critic, bidder, belief = load_models(args.play_ckpt, belief_path, device)
+    if bidder is None and args.bidder_ckpt and Path(args.bidder_ckpt).exists():
+        bidder = load_checkpoint_bundle(args.bidder_ckpt, device=device).bidder
 
     cfg = BeliefSearchConfig(
         top_k=args.top_k,
@@ -71,6 +85,11 @@ def main() -> None:
         skip_threshold=args.skip_threshold,
         num_worlds=args.num_worlds,
         rollout_depth=args.rollout_depth,
+        use_successive_halving=not args.no_sh,
+        sh_stage1_top_k=args.sh_stage1_k,
+        sh_stage1_worlds=args.sh_stage1_w,
+        sh_stage1_depth=args.sh_stage1_d,
+        sh_stage2_top_k=args.sh_stage2_k,
         prior_weight=args.prior_weight,
         use_endgame_solver=not args.no_endgame,
         endgame_card_threshold=args.endgame_threshold,
@@ -82,8 +101,9 @@ def main() -> None:
     )
 
     tag_b = "Belief" if belief is not None else "Uniform"
+    tag_sh = f"SH({cfg.sh_stage1_top_k}x{cfg.sh_stage1_worlds}->{cfg.sh_stage2_top_k}x{cfg.num_worlds},D={cfg.rollout_depth})" if cfg.use_successive_halving else f"K={cfg.top_k},W={cfg.num_worlds},D={cfg.rollout_depth}"
     tag_e = f"+EG({args.endgame_threshold})" if cfg.use_endgame_solver else ""
-    search_name = f"FIEND-Search[{tag_b},K={cfg.top_k},W={cfg.num_worlds},D={cfg.rollout_depth}{tag_e}]"
+    search_name = f"FIEND-Search[{tag_b},{tag_sh}{tag_e}]"
     greedy_bot = NeuralPolicyBot(actors, device=device, greedy=True, use_bf16=use_bf16, name="FIEND-Greedy")
     search_bot = BeliefSearchBot(actors, critic, belief_net=belief, cfg=cfg, device=device, name=search_name)
 
@@ -97,7 +117,7 @@ def main() -> None:
             include_oracle=False,
             mode=BiddingMode.RANDOM,
         )
-        res = ev.evaluate(search_bot, greedy_bot, num_deals=args.num_deals, base_seed=args.base_seed, anchor_elo_b=2268.3)
+        res = ev.evaluate(search_bot, greedy_bot, num_deals=args.num_deals, base_seed=args.base_seed, anchor_elo_b=args.anchor_elo)
         print(res.summary(), flush=True)
     else:
         assert bidder is not None, "Standard mode benchmark requires a checkpoint containing 'bidder'"

@@ -27,8 +27,8 @@ pytest
 
 # 3) 启动人机对战（不传 --ckpt 时自动回退到内置启发式 AI）
 python fiend/cli/play.py `
-  --ckpt checkpoints/bid_joint_v2/best_joint.pt `
-  --belief-ckpt checkpoints/belief_v1/best_belief.pt `
+  --ckpt checkpoints/fiend_v2_joint/latest.pt `
+  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
   --search --mode standard --seat 0 --xray --device cuda
 ```
 

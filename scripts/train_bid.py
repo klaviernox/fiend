@@ -14,17 +14,19 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from fiend.bots import NeuralPolicyBot
-from fiend.eval import BiddingDuplicateEvaluator
-from fiend.models import HeuristicBidder
+from fiend.eval import BiddingDuplicateEvaluator, NeuralBidder
+from fiend.models import HeuristicBidder, load_checkpoint_bundle
 from fiend.rl.bidding_ppo import JointBidPlayConfig, JointBidPlayTrainer, prewarm_bidding_net
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Milestone 4: Phase-2 Single-Round Bidding Pre-warm & Joint Fine-Tuning")
-    p.add_argument("--run-name", type=str, default="bid_joint_v2")
-    p.add_argument("--play-ckpt", type=str, required=True, help="Phase-1 play checkpoint")
+    p = argparse.ArgumentParser(description="Milestone 4 / Phase 3b: Single-Round Bidding Pre-warm & Joint Fine-Tuning")
+    p.add_argument("--run-name", type=str, default="fiend_v2_joint")
+    p.add_argument("--play-ckpt", type=str, required=True, help="Play checkpoint (v1 or v2, auto-detects arch)")
+    p.add_argument("--ref-bidder-ckpt", type=str, default="", help="Optional reference bidder checkpoint to evaluate against (else HeuristicBidder)")
     p.add_argument("--num-envs", type=int, default=512)
     p.add_argument("--num-threads", type=int, default=14)
+    p.add_argument("--history-window", type=int, default=0, help="0 = auto-detect from play-ckpt")
     p.add_argument("--steps-per-seat", type=int, default=4096)
     p.add_argument("--prewarm-samples", type=int, default=16000)
     p.add_argument("--prewarm-mc", type=int, default=6)
@@ -56,9 +58,16 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    # Auto-detect architecture & history_window from play_ckpt
+    meta_payload = torch.load(args.play_ckpt, map_location="cpu", weights_only=True)
+    mcfg = meta_payload.get("model_config", {})
+    acfg = mcfg.get("actor", {}) if isinstance(mcfg, dict) else {}
+    hist_win = args.history_window if args.history_window > 0 else int(meta_payload.get("history_window", 24))
+
     cfg = JointBidPlayConfig(
         num_envs=args.num_envs,
         num_threads=args.num_threads,
+        history_window=hist_win,
         steps_per_seat=args.steps_per_seat,
         freeze_play_updates=args.freeze_play_updates,
         total_updates=args.total_updates,
@@ -71,6 +80,13 @@ def main() -> None:
         std_bid_prob_start=args.std_bid_prob_start,
         std_bid_prob_end=args.std_bid_prob_end,
         std_bid_prob_anneal_updates=args.std_bid_prob_anneal_updates,
+        hist_dim=int(acfg.get("hist_dim", 128)),
+        backbone_dim=int(acfg.get("backbone_dim", 512)),
+        embed_dim=int(acfg.get("embed_dim", 256)),
+        num_res_blocks=int(acfg.get("num_res_blocks", 3)),
+        history_arch=str(acfg.get("history_arch", "gru")),
+        history_layers=int(acfg.get("history_layers", 1)),
+        history_heads=int(acfg.get("history_heads", 4)),
         seed=args.seed,
         device=args.device,
         use_bf16=not args.no_bf16,
@@ -80,7 +96,9 @@ def main() -> None:
     trainer = JointBidPlayTrainer(cfg)
     trainer.load_phase1_play_checkpoint(args.play_ckpt)
     print(
-        f"[Phase-2] Loaded Phase-1 Play+Critic from {args.play_ckpt}\n"
+        f"[Phase-3b] Loaded Play+Critic from {args.play_ckpt}\n"
+        f"  Arch: backbone={cfg.backbone_dim}, blocks={cfg.num_res_blocks}, "
+        f"hist={cfg.history_arch}-{cfg.history_layers}L (L={cfg.history_window})\n"
         f"  Two-stage: freeze_play={cfg.freeze_play_updates}, total={cfg.total_updates}, "
         f"min_bid_samples={cfg.min_bid_samples}, oracle_blend={cfg.oracle_bid_blend}",
         flush=True,
@@ -88,9 +106,16 @@ def main() -> None:
 
     phase1_actors = [copy.deepcopy(a).eval() for a in trainer.actors]
     phase1_play_bot = NeuralPolicyBot(
-        phase1_actors, device=trainer.device, greedy=True, prior_tau=0.0, use_bf16=trainer.use_bf16, name="Phase1Play"
+        phase1_actors, device=trainer.device, greedy=True, prior_tau=0.0, use_bf16=trainer.use_bf16, name="BasePlay"
     )
-    heur_bidder = HeuristicBidder(name="HeuristicBidder")
+    if args.ref_bidder_ckpt and Path(args.ref_bidder_ckpt).exists():
+        rb = load_checkpoint_bundle(args.ref_bidder_ckpt, device=trainer.device)
+        assert rb.bidder is not None, f"No bidder found in {args.ref_bidder_ckpt}"
+        ref_bidder = NeuralBidder(rb.bidder, device=trainer.device, greedy=True, name="RefBid")
+        ref_label = f"{Path(args.ref_bidder_ckpt).parent.name}Bid+BasePlay"
+    else:
+        ref_bidder = HeuristicBidder(name="HeuristicBidder")
+        ref_label = "HeuristicBid+BasePlay"
 
     writer = SummaryWriter(log_dir=str(log_dir))
 
@@ -158,12 +183,12 @@ def main() -> None:
                 res = evaluator.evaluate(
                     bidder_a=j_bid,
                     player_a=j_play,
-                    bidder_b=heur_bidder,
+                    bidder_b=ref_bidder,
                     player_b=phase1_play_bot,
                     num_deals=args.eval_deals,
                     base_seed=700000,
                 )
-                print("  [Eval vs HeuristicBid+Phase1Play] " + res.summary().replace("\n", "\n    "), flush=True)
+                print(f"  [Eval vs {ref_label}] " + res.summary().replace("\n", "\n    "), flush=True)
                 writer.add_scalar("eval/joint_mean_score", res.mean_score_a_per_game, step)
                 writer.add_scalar("eval/joint_net_deal_wr", res.net_deal_win_rate_a, step)
                 trainer.save_checkpoint(ckpt_dir / "latest.pt")

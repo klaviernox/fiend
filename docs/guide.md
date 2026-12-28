@@ -43,29 +43,38 @@ cmake --build build
 # 1) 运行 C++ 8 组规则边界用例、200 组穷举交叉校验与 100 万局多线程 Fuzz 压测
 .\build\test_engine.exe 1000000 16
 
-# 2) 运行全套 Python 单元测试（33 项，耗时约 12 秒）
+# 2) 运行全套 Python 单元测试（43 项，耗时约 14 秒）
 pytest -v
 ```
 
 ---
 
-## 3. 三阶段训练流水线
+## 3. FIEND v2 训练流水线
 
 ```powershell
-# 一期：纯出牌四席位非对称 CTDE PPO 训练（bidding_mode=RANDOM，600 轮约 1.5~2 小时）
+# 1) 主干出牌长训（886d + L=64 PreLN-Transformer-2L + 768d/4blk，80% STANDARD 混合叫分，2800 轮约 10~11 小时）
 python scripts/train_play.py `
-  --run-name play_v1 --num-envs 512 --num-threads 14 --steps-per-seat 8192 `
-  --total-updates 600 --eval-interval 20 --eval-deals 200 --pool-add-interval 15
+  --run-name fiend_v2 --num-envs 512 --num-threads 14 `
+  --history-window 64 --history-arch transformer --history-layers 2 `
+  --backbone-dim 768 --num-res-blocks 4 --steps-per-seat 8192 --total-updates 2800 `
+  --actor-lr 2.5e-4 --actor-lr-end 3e-5 --critic-lr 4e-4 --critic-lr-end 6e-5 `
+  --ent-coef 0.015 --ent-coef-end 0.002 --decay-start-frac 0.30 `
+  --standard-bid-prob 0.8 --bidder-ckpt checkpoints/bid_joint_v2/best_joint.pt `
+  --eval-interval 50 --eval-anchor-ckpt checkpoints/play_v1/best_vs_heuristic.pt `
+  --eval-std-ckpt checkpoints/bid_joint_v2/best_joint.pt
 
-# 二期：基于一期权重做叫分预热 + 两段式联合微调（200 轮约 12~15 分钟）
+# 2) 叫分预热 + 两段式联合微调（自动识别 v2 模型结构，180 轮约 12 分钟，产出单文件一体化权重）
 python scripts/train_bid.py `
-  --run-name bid_joint_v2 --play-ckpt checkpoints/play_v1/best_vs_heuristic.pt `
-  --num-envs 512 --num-threads 14 --freeze-play-updates 60 --total-updates 200
+  --run-name fiend_v2_joint --play-ckpt checkpoints/fiend_v2/latest.pt `
+  --ref-bidder-ckpt checkpoints/bid_joint_v2/best_joint.pt `
+  --freeze-play-updates 60 --total-updates 180 --actor-lr 1.5e-5 --critic-lr 5e-5
 
-# 三期：显式对手手牌推断网络 BeliefNet 在线自博弈监督训练（200 万样本约 3 分钟）
+# 3) BeliefNet v2 在线自博弈监督训练（886d + L=64 PreLN-Transformer，800 万样本约 14 分钟）
 python scripts/train_belief.py `
-  --run-name belief_v1 --play-ckpt checkpoints/bid_joint_v2/best_joint.pt `
-  --mode standard --num-envs 512 --num-threads 14 --total-steps 2000000
+  --run-name belief_v2 --play-ckpt checkpoints/fiend_v2/latest.pt `
+  --bidder-ckpt checkpoints/bid_joint_v2/best_joint.pt --mode standard `
+  --history-window 64 --history-arch transformer --history-layers 2 `
+  --backbone-dim 768 --num-res-blocks 4 --total-steps 8000000
 
 # 启动 TensorBoard 实时查看曲线
 tensorboard --logdir runs
@@ -73,18 +82,23 @@ tensorboard --logdir runs
 
 ---
 
-## 4. 基准评测与消融脚本
+## 4. 跨代复式评测与性能基准脚本
 
 ```powershell
-# 1) 完整含叫分 4 座位轮换复式评测（FIEND-Search vs 同权重 FIEND-Greedy）
+# 1) 跨代复式对抗（自动兼容 v1 802d/L=24 与 v2 886d/L=64 权重同场对打）
+python scripts/eval_match.py `
+  --agent-a checkpoints/fiend_v2_joint/latest.pt `
+  --agent-b checkpoints/play_v1/best_vs_heuristic.pt `
+  --mode random --num-deals 1000 --anchor-elo-b 1365.4
+
+# 2) 完整含叫分搜索复式评测（默认连续减半 SH 12x16->3x64, D=8 + EG=32）
 python scripts/bench_search.py `
-  --play-ckpt checkpoints/bid_joint_v2/best_joint.pt `
-  --belief-ckpt checkpoints/belief_v1/best_belief.pt `
+  --play-ckpt checkpoints/fiend_v2_joint/latest.pt `
+  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
   --mode standard --num-deals 150
 
-# 2) 无叫分 2-Game 复式评测与消融参数示例（如 --no-belief / --rollout-depth 0 / --no-endgame）
-python scripts/bench_search.py `
-  --mode random --num-deals 200 --top-k 8 --num-worlds 64 --rollout-depth 8 --endgame-threshold 28
+# 3) GPU 历史编码器与 Batched4SeatActor 吞吐微基准
+python scripts/bench_v2_perf.py
 ```
 
 ---
@@ -92,19 +106,19 @@ python scripts/bench_search.py `
 ## 5. 交互式 CLI 与 X-Ray 透视复盘
 
 ```powershell
-# 1) 人类执 0 号位完整含叫分实战（开启 Belief-Guided 搜索 + 残局求解 + 全量透视）
+# 1) 人类执 0 号位完整含叫分实战（v2 一体化权重 + BeliefNet v2 + 连续减半搜索 + 残局求解）
 python fiend/cli/play.py `
-  --ckpt checkpoints/bid_joint_v2/best_joint.pt `
-  --belief-ckpt checkpoints/belief_v1/best_belief.pt `
+  --ckpt checkpoints/fiend_v2_joint/latest.pt `
+  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
   --search --mode standard --seat 0 --xray --device cuda
 
 # 2) 纯 AI 4 席位观战复盘（纯策略直推，可不占 GPU）
-python fiend/cli/play.py --ckpt checkpoints/play_v1/best_vs_heuristic.pt --watch --xray --device cpu
+python fiend/cli/play.py --ckpt checkpoints/fiend_v2_joint/latest.pt --watch --xray --device cpu
 
 # 3) 导入自定义残局 JSON 分析（不传 --ckpt 时自动回退至内置 HeuristicBot）
 python fiend/cli/play.py `
-  --ckpt checkpoints/bid_joint_v2/best_joint.pt `
-  --belief-ckpt checkpoints/belief_v1/best_belief.pt `
+  --ckpt checkpoints/fiend_v2_joint/latest.pt `
+  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
   --search --puzzle examples/endgame_puzzle.json --seat 0 --xray --device cuda
 ```
 
@@ -112,15 +126,14 @@ python fiend/cli/play.py `
 
 ---
 
-## 6. 推理期搜索超参（`K` / `W` / `D` / `EG`）调优参考
+## 6. 推理期搜索超参（`SH / K / W / D / EG`）调优参考
 
-- **`K` (`--search-top-k`)**：根节点评估的候选动作上限（受 `top_p=0.98` 截断）；当 Top-1 策略概率 $\ge 0.92$ 且未进入残局时自动跳过搜索。
-- **`W` (`--search-worlds`)**：每个候选动作共享采样的平行世界数（公共随机数 CRN）。控制蒙特卡洛估计方差（$\text{SE} \propto 1/\sqrt{W}$）；在 GPU 上呈**显著亚线性**延迟扩展，性价比极高。
-- **`D` (`--search-depth`)**：GPU 批量 `SeatActor` 前瞻有效决策步数（自动快进唯一动作）。控制叶子估值偏差；四人斗地主 1 轮响应约 4 步，耗时随 `D` **近似线性**增长。
-- **`EG` (`endgame_card_threshold`)**：四家总余牌不高于该阈值时触发 C++ Alpha-Beta 精确胜负求解，未在节点预算内收束的世界无缝回退至神经网络前瞻。
+- **两阶段连续减半（默认开启，可用 `--no-sh` 关闭）**：当候选数 $> 3$ 时，Stage 1 先以 `(K=12, W=16, D=4)` 宽扫全候选，再将算力集中至前 3 名决赛候选深搜 `(W=64, D=8)`；高置信度步（Top-1 $\ge 0.92$ 且非残局）自动跳过搜索。
+- **`W` (`--search-worlds`)**：平行世界数（公共随机数 CRN），控制蒙特卡洛方差（$\text{SE} \propto 1/\sqrt{W}$），在 GPU 上呈**显著亚线性**扩展。
+- **`D` (`--search-depth`)**：GPU 批量 `Batched4SeatActor` 前瞻有效决策步数，控制叶子估值偏差，耗时随 `D` 近似线性增长。
+- **`EG` (`endgame_card_threshold`)**：四家总余牌不高于该阈值（默认 `32`）时触发 C++ POD Alpha-Beta 精确胜负求解，未收束世界无缝回退至神经网络前瞻。
 
-| 使用场景 | 推荐 `(K, W, D, EG)` | 实测 / 预估单次搜索耗时（RTX 5070 Ti） | 说明 |
+| 使用场景 | 推荐配置 | 实测单次搜索 / 全步耗时（v2 大模型, RTX 5070 Ti） | 说明 |
 | :--- | :---: | :---: | :--- |
-| **大样本快速批跑评测** | `(6, 24, 4, 26)` | ~50 ms | 速度与棋力平衡（已验证 +33.1 Elo / +0.160 分） |
-| **日常 CLI / 默认强棋力** | **`(8, 64, 8, 28)`** | **~101 ms** | 2 轮完整战术前瞻 + 超低采样方差，无感延迟 |
-| **实时外部对弈（1–3s 预算）** | `(8, 96, 8, 30)` | ~140–180 ms | 更低方差与更早残局精确解，仍远低于 1 秒上限 |
+| **默认实战 / 复式评测** | **`SH(12×16→3×64, D=8) + EG(32)`** | **~55 ms / ~12 ms** | 覆盖 12 候选 + 2 轮深搜 + 32 张残局精确解，极速无感 |
+| **极限长思考（1–3s 预算）** | `SH(12×24→4×96, D=8) + EG(34)` | ~90–120 ms / ~22 ms | 更低采样方差与更大残局精确解覆盖，仍远低于 1 秒上限 |

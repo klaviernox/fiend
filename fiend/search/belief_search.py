@@ -26,17 +26,24 @@ from fiend.models.ragged import segmented_log_softmax, segmented_sample
 
 @dataclass
 class BeliefSearchConfig:
-    top_k: int = 8                      # Max candidate root moves to evaluate via search
+    top_k: int = 8                      # Max candidate root moves (when SH disabled)
     top_p: float = 0.98                 # Cumulative policy mass cutoff (keeps >= 2 candidates)
     skip_threshold: float = 0.92        # Skip search if Top-1 policy prob >= skip_threshold
-    num_worlds: int = 64                # Number of Belief-sampled worlds per candidate (W)
-    rollout_depth: int = 8              # Plies of batched SeatActor lookahead before OracleCritic (D)
+    num_worlds: int = 64                # Worlds per candidate (Stage 2 or uniform search)
+    rollout_depth: int = 8              # Lookahead plies (Stage 2 or uniform search)
     prior_weight: float = 0.02          # Mild log-prior tie-breaker weight
+    # Two-stage Successive Halving: wide fast sweep (Stage 1) -> deep low-variance finalists (Stage 2)
+    use_successive_halving: bool = True
+    sh_stage1_top_k: int = 12           # Max root candidates swept in Stage 1
+    sh_stage1_worlds: int = 16          # Worlds per candidate in Stage 1
+    sh_stage1_depth: int = 4            # Lookahead plies in Stage 1
+    sh_stage2_top_k: int = 3            # Finalists promoted to full (num_worlds, rollout_depth)
+    sh_margin: float = 0.03             # Promote up to sh_stage2_top_k+1 if within margin of Stage 1 best
     use_endgame_solver: bool = True     # Switch to exact C++ Alpha-Beta solver in endgame
-    endgame_card_threshold: int = 28    # Trigger endgame solver when total cards across 4 players <= threshold
-    endgame_max_nodes: int = 80000      # Per-world node budget for C++ endgame solver
+    endgame_card_threshold: int = 32    # Trigger endgame solver when total cards across 4 players <= threshold
+    endgame_max_nodes: int = 120000     # Per-world node budget for C++ endgame solver
     endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver
-    history_window: int = 24
+    history_window: int = 64
     num_threads: int = 12
     use_bf16: bool = True
     use_pinned_memory: bool = True      # Reusable pinned host staging buffers for fast H2D DMA
@@ -128,11 +135,14 @@ class BeliefSearchEngine:
         ownership_probs: Optional[np.ndarray],
         acting_is_ll: bool,
         max_voluntary_wild: int = 4,
+        num_worlds_override: Optional[int] = None,
+        rollout_depth_override: Optional[int] = None,
     ) -> Tuple[np.ndarray, bool, float]:
         """Run C++ RolloutBatch + GPU lookahead / EndgameSolver -> win_probs [K]."""
         cfg = self.cfg
         K = len(candidate_actions)
-        W = cfg.num_worlds
+        W = cfg.num_worlds if num_worlds_override is None else int(num_worlds_override)
+        D = cfg.rollout_depth if rollout_depth_override is None else int(rollout_depth_override)
         M = K * W
         seed = int(self._rng.integers(1, 2**62))
 
@@ -168,13 +178,13 @@ class BeliefSearchEngine:
             root_probs = ll_wins if acting_is_ll else (1.0 - ll_wins)
             return root_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
 
-        # Otherwise run batched GPU SeatActor rollout for `rollout_depth` plies
+        # Otherwise run batched GPU SeatActor rollout for `D` plies
         # Phase-2 optimization: single contiguous H2D upload per ply, fused 4-seat Batched4SeatActor
         # (zero GPU->CPU syncs inside ply, single bmm across all 4 seats), and 1 D2H sync per ply!
-        need_actions_first = cfg.rollout_depth > 0
-        obs = batch_cpp.observe(include_actions=need_actions_first, include_oracle=(cfg.rollout_depth == 0))
+        need_actions_first = D > 0
+        obs = batch_cpp.observe(include_actions=need_actions_first, include_oracle=(D == 0))
 
-        for ply in range(cfg.rollout_depth):
+        for ply in range(D):
             dones_np = obs["dones"]
             active_mask_np = dones_np == 0
             if not np.any(active_mask_np):
@@ -206,7 +216,7 @@ class BeliefSearchEngine:
                 c_loc, _ = segmented_sample(logits_all, env_ids_all, offsets_all, M, greedy=True)
 
             actions_m = c_loc.to(torch.int32).cpu().numpy()
-            is_last_ply = (ply == cfg.rollout_depth - 1)
+            is_last_ply = (ply == D - 1)
             obs = batch_cpp.step(
                 actions_m,
                 include_actions=not is_last_ply,
@@ -245,6 +255,104 @@ class BeliefSearchEngine:
             root_win_probs[leaf_idx] = np.where(same_team, p_leaf, 1.0 - p_leaf)
 
         return root_win_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
+
+    def _select_and_evaluate_candidates(
+        self,
+        root_state: GameState,
+        all_actions: List[Action],
+        probs: np.ndarray,
+        ownership_probs: Optional[np.ndarray],
+        acting_is_ll: bool,
+        max_voluntary_wild: int = 4,
+    ) -> Tuple[int, List[Tuple[int, float, float, float]], bool, float]:
+        """Select root candidates and run either uniform or Two-Stage Successive Halving search."""
+        cfg = self.cfg
+        order = np.argsort(-probs)
+        max_k = cfg.sh_stage1_top_k if cfg.use_successive_halving else cfg.top_k
+
+        cand_indices: List[int] = []
+        cum_p = 0.0
+        for idx_np in order[:max_k]:
+            idx = int(idx_np)
+            cand_indices.append(idx)
+            cum_p += float(probs[idx])
+            if len(cand_indices) >= 2 and cum_p >= cfg.top_p:
+                break
+
+        # Two-Stage Successive Halving when there are more candidates than Stage 2 budget
+        if (
+            cfg.use_successive_halving
+            and len(cand_indices) > cfg.sh_stage2_top_k
+            and cfg.sh_stage1_worlds < cfg.num_worlds
+        ):
+            s1_actions = [all_actions[idx] for idx in cand_indices]
+            s1_evs, s1_eg, s1_sf = self._evaluate_worlds_batched(
+                root_state,
+                s1_actions,
+                ownership_probs,
+                acting_is_ll,
+                max_voluntary_wild=max_voluntary_wild,
+                num_worlds_override=cfg.sh_stage1_worlds,
+                rollout_depth_override=min(cfg.sh_stage1_depth, cfg.rollout_depth),
+            )
+            s1_scored = [
+                (
+                    idx,
+                    float(probs[idx]),
+                    float(s1_evs[k]),
+                    float(s1_evs[k]) + cfg.prior_weight * float(np.log(max(float(probs[idx]), 1e-6))),
+                )
+                for k, idx in enumerate(cand_indices)
+            ]
+            s1_scored.sort(key=lambda x: -x[3])
+
+            # Promote top sh_stage2_top_k finalists (plus 1 extra if within sh_margin of leader)
+            best_s1 = s1_scored[0][3]
+            finalists = [x[0] for x in s1_scored[: cfg.sh_stage2_top_k]]
+            if len(s1_scored) > cfg.sh_stage2_top_k and (best_s1 - s1_scored[cfg.sh_stage2_top_k][3]) <= cfg.sh_margin:
+                finalists.append(s1_scored[cfg.sh_stage2_top_k][0])
+
+            s2_actions = [all_actions[idx] for idx in finalists]
+            s2_evs, s2_eg, s2_sf = self._evaluate_worlds_batched(
+                root_state,
+                s2_actions,
+                ownership_probs,
+                acting_is_ll,
+                max_voluntary_wild=max_voluntary_wild,
+                num_worlds_override=cfg.num_worlds,
+                rollout_depth_override=cfg.rollout_depth,
+            )
+            finalist_map = {idx: float(s2_evs[k]) for k, idx in enumerate(finalists)}
+            scored = []
+            for idx, pr, ev1, _ in s1_scored:
+                ev = finalist_map.get(idx, ev1)
+                comb = ev + cfg.prior_weight * float(np.log(max(pr, 1e-6)))
+                # Keep finalists ranked ahead of eliminated Stage-1 moves unless tie
+                scored.append((idx, pr, ev, comb, idx in finalist_map))
+            scored.sort(key=lambda x: (not x[4], -x[3]))
+            out_scored = [(idx, pr, ev, comb) for (idx, pr, ev, comb, _) in scored]
+            return out_scored[0][0], out_scored, (s1_eg or s2_eg), max(s1_sf, s2_sf)
+
+        # Direct single-stage search (either SH disabled or <= sh_stage2_top_k plausible candidates)
+        cand_actions = [all_actions[idx] for idx in cand_indices]
+        search_evs, used_eg, solved_frac = self._evaluate_worlds_batched(
+            root_state,
+            cand_actions,
+            ownership_probs,
+            acting_is_ll,
+            max_voluntary_wild=max_voluntary_wild,
+        )
+        scored_single = [
+            (
+                idx,
+                float(probs[idx]),
+                float(search_evs[k]),
+                float(search_evs[k]) + cfg.prior_weight * float(np.log(max(float(probs[idx]), 1e-6))),
+            )
+            for k, idx in enumerate(cand_indices)
+        ]
+        scored_single.sort(key=lambda x: -x[3])
+        return scored_single[0][0], scored_single, used_eg, solved_frac
 
     @torch.no_grad()
     def search_state(self, root_state: GameState, legal_actions: List[Action]) -> SearchResult:
@@ -314,16 +422,6 @@ class BeliefSearchEngine:
                     candidates=[(top1_idx, top1_prob, top1_prob, top1_prob)],
                 )
 
-            # Pick Top-K candidates covering top_p mass (at least 2)
-            cand_indices = []
-            cum_p = 0.0
-            for idx_np in order[: self.cfg.top_k]:
-                idx = int(idx_np)
-                cand_indices.append(idx)
-                cum_p += float(probs[idx])
-                if len(cand_indices) >= 2 and cum_p >= self.cfg.top_p:
-                    break
-
             # Query BeliefNet posterior if provided
             own_probs_np: Optional[np.ndarray] = None
             if self.belief_net is not None:
@@ -335,24 +433,9 @@ class BeliefSearchEngine:
                     .astype(np.float32, copy=False)
                 )
 
-        cand_actions = [legal_actions[idx] for idx in cand_indices]
-        search_evs, used_eg, solved_frac = self._evaluate_worlds_batched(
-            root_state, cand_actions, own_probs_np, acting_is_ll
+        best_idx, scored, used_eg, solved_frac = self._select_and_evaluate_candidates(
+            root_state, legal_actions, probs, own_probs_np, acting_is_ll, max_voluntary_wild=4
         )
-
-        # Combine expected win prob with mild log-prior regularization
-        scored = []
-        best_score = -1e9
-        best_idx = top1_idx
-        for k, idx in enumerate(cand_indices):
-            pr = float(probs[idx])
-            ev = float(search_evs[k])
-            comb = ev + self.cfg.prior_weight * float(np.log(max(pr, 1e-6)))
-            scored.append((idx, pr, ev, comb))
-            if comb > best_score:
-                best_score = comb
-                best_idx = idx
-        scored.sort(key=lambda x: -x[3])
 
         ms = (time.perf_counter() - t0) * 1000.0
         self.searched_decisions += 1
@@ -470,29 +553,11 @@ class BeliefSearchBot(BaseBot):
                     t0 = time.perf_counter()
                     st_ref = vec_env.state(env_i)
                     all_acts = st_ref.legal_actions(max_vw)
-                    order = np.argsort(-p_slice)
-                    cand_indices = []
-                    cum_p = 0.0
-                    for idx_np in order[: self.engine.cfg.top_k]:
-                        idx = int(idx_np)
-                        cand_indices.append(idx)
-                        cum_p += float(p_slice[idx])
-                        if len(cand_indices) >= 2 and cum_p >= self.engine.cfg.top_p:
-                            break
-                    cand_actions = [all_acts[idx] for idx in cand_indices]
                     own_p = own_probs_batch[b_pos] if own_probs_batch is not None else None
                     acting_is_ll = (seat == 0)
-                    evs, used_eg, _ = self.engine._evaluate_worlds_batched(
-                        st_ref, cand_actions, own_p, acting_is_ll, max_voluntary_wild=max_vw
+                    best_idx, _, used_eg, _ = self.engine._select_and_evaluate_candidates(
+                        st_ref, all_acts, p_slice, own_p, acting_is_ll, max_voluntary_wild=max_vw
                     )
-
-                    best_score = -1e9
-                    best_idx = int(order[0])
-                    for k, idx in enumerate(cand_indices):
-                        comb = float(evs[k]) + self.engine.cfg.prior_weight * float(np.log(max(float(p_slice[idx]), 1e-6)))
-                        if comb > best_score:
-                            best_score = comb
-                            best_idx = idx
                     out[local_positions[j]] = best_idx
                     self.engine.searched_decisions += 1
                     if used_eg:

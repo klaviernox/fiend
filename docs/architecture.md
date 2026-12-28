@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    A["C++20 VecEnv (Thread Pool, Forced-Move Auto-Advance)"] -->|"state 802d + oracle 1126d + bid 136d + 22B hist + 20B raw_actions"| B["GPU BF16 Feature Unpacker"]
+    A["C++20 VecEnv (Thread Pool, Forced-Move Auto-Advance)"] -->|"state 886d + oracle 1210d + bid 136d + 22B hist(L=64) + 20B raw_actions"| B["GPU BF16 Feature Unpacker"]
     B --> C["4x SeatActor (Split-Encoder + Log-Multiplicity Prior)"]
     B --> D["OracleCritic (Team Win Prob BCE)"]
     B --> E["BiddingNet (Masked 0/1/2/3 Policy + Return Value)"]
@@ -46,19 +46,20 @@ flowchart LR
 
 | 特征张量 | 维度 / 格式 | 生成端 | 组成说明 |
 | :--- | :--- | :---: | :--- |
-| `state_feats` | `float32[B, 802]` | C++ | 己方手牌 (108) + 公开底牌 (108) + 未知余牌 (108) + 相对视角四家已出牌 (432) + 四家余牌数/报单/报双/$\le 5$/地主标记 (20) + 相对地主站位 One-hot (4) + 桌面 `last_move` / `last_player` / `pass_count` / `highest_bid` / 自由出牌标志 (22) |
-| `oracle_feats` | `float32[B, 1126]` | C++ | 完整 `state_feats` (802) + 其余三家真实私有手牌 (324) |
+| `state_feats` | `float32[B, 886]` | C++ | **前缀 `[0..802)` 与 v1 位级完全兼容**（己方手牌 108 + 底牌 108 + 未知余牌 108 + 四家已出牌 432 + 余牌数/报单/地主标记 20 + 相对地主站位 4 + 桌面状态 22）+ **v2 追加 `[802..822)` 四家相对叫分历史 (20)** + **`[822..886)` 全盘 8 类牌型过牌负信息摘要 (64)**（放弃压牌的最小强度与过牌频率，零衰减） |
+| `oracle_feats` | `float32[B, 1210]` | C++ | 完整 `state_feats` (886) + 其余三家真实私有手牌 (324)；v1 权重前向自动切片 `[0..802)` + `[-324:]` 兼容 |
 | `bid_feats` | `float32[B, 136]` | C++ | 25 张手牌 (108) + 叫分顺位 One-hot (4) + 当前最高分 One-hot (4) + 相对席位前序叫分状态 (16) + 王数/炸弹数/大牌数/末家全零标志 (4) |
-| `history_raw` | `uint8[B, L, 22]` | C++ | 最近 $L=24$ 步右对齐紧凑记录：`[valid(1B), rel_player(1B), Action(20B)]`；GPU 端实时展开为 `128` 维序列输入 GRU |
+| `history_raw` | `uint8[B, L, 22]` | C++ | 最近 $L=64$ 步（v1 为 24）右对齐紧凑记录：`[valid(1B), rel_player(1B), Action(20B)]`；GPU 端实时展开为 `128` 维序列输入 `Pre-LN Transformer` 或 `GRU` |
 | `raw_actions` → `action_feats` | `uint8[N, 20]` → `bf16[N, 236]` | C++ 传输 / GPU 展开 | 消耗物理牌 `phys` (108) + **扣牌后剩余手牌 `hand - phys` (108)** + 逻辑牌型 One-hot (10) + 10 维标量（总张数、用王数、自愿顶王数 $e$ 及标志、rank、length、硬炸/软炸/天王炸、$\ln C_s$） |
 
 ---
 
 ## 3. 四席位非对称 Actor-Critic（一期出牌）
 
-### 3.1 `SeatActor`（Split-Encoder，每席位 `2.56M` 参数）
+### 3.1 `SeatActor`（Split-Encoder，v1 `2.56M` / v2 `6.26M` 参数）
 - 按相对地主位置拆分为 4 个独立策略网络与独立优化器（`Landlord / Down / Across / Up`）。
-- **`StateBackbone`（每步 1 次）**：1 层 `GRU(128)` 聚合历史序列 + 3 层 Pre-LN `ResMLP(512)` 提取状态嵌入 $z_s \in \mathbb{R}^{256}$。
+- **`StateBackbone`（每步 1 次）**：`HistoryEncoder`（v1 为 1 层 `GRU(128, L=24)`；v2 升级为 **2 层 Pre-LN Transformer (`d=128, 4 heads, L=64`)**，利用右对齐相对步距位置编码 + `[CLS]` 池化 + PyTorch `SDPA`）+ Pre-LN `ResMLP`（v1 为 3 层 `512d`，v2 扩容为 **4 层 `768d`**）提取状态嵌入 $z_s \in \mathbb{R}^{256}$。
+- **跨代前向兼容**：[fiend/models/checkpoint.py](../fiend/models/checkpoint.py) 自动反推任意 checkpoint 维度并在前向自动做前缀/尾部切片，支持 v1（`802d / L=24 / GRU`）与 v2（`886d / L=64 / Transformer`）在同一个 `VecEnv` 中直接复式对抗。
 - **`ActionHead`（对变长 $N$ 个候选并行执行）**：GPU 实时展开 20B 动作特征 → 2 层 `MLP(256)` 得 $z_a$ → 特征调制融合 $\text{MLP}_{\text{score}}(z_s[e_i] \odot z_a,\ z_a) \to f_\theta(s, a)$。
 - **退火式组内变体数对数先验**：
   $$\text{logit}_{\text{eff}}(s, a) = f_\theta(s, a) - \tau \ln C_s(a.\text{logic})$$
@@ -87,25 +88,27 @@ flowchart LR
 
 为在不破坏纯不完美信息约束的前提下进一步释放已训 `SeatActor` 与全知 `OracleCritic` 的潜力，系统引入三阶段推理期增强流水线：
 
-### 5.1 `BeliefNet`（显式对手暗牌后验网络，`2.40M` 参数）
-- **输入**：与策略网络完全一致的不完美信息观测 `state_feats(802)` + `history_raw(22B × L)`（零未来/私有信息泄露）。
-- **结构**：`HistoryEncoder(128)` + 3 层 Pre-LN `ResMLP(512)`，输出双头预测：
+### 5.1 `BeliefNet`（显式对手暗牌后验网络，v1 `2.40M` / v2 `6.15M` 参数）
+- **输入**：与策略网络完全一致的不完美信息观测 `state_feats(886)`（含四家叫分历史与 8 类过牌负信息）+ `history_raw(22B × L)`（零未来/私有信息泄露）。
+- **结构**：v2 采用 2 层 Pre-LN Transformer `HistoryEncoder(128, L=64)` + 4 层 Pre-LN `ResMLP(768)`，输出双头预测：
   - **归属分布头** `ownership_logits [B, 15, 3]`：预测每个点数 $r$ 的单张未见牌落入相对下家/对家/上家的条件概率 $q_{r,j}$，以真实对手张数 $y_{j,r}$ 加权的多项负对数似然训练；
   - **边际张数头** `count_logits [B, 3, 15, 9]`：预测三家各点数持有 $0..8$ 张的边际分布（大小王自动屏蔽 $3..8$ 非法档位），直接聚合为单点期望张数与炸弹威胁概率 $P(y_{j,r} \ge 4)$。
-- **在线自博弈监督**：[scripts/train_belief.py](../scripts/train_belief.py) 复用 `VecEnv(include_oracle=True)` 由现役策略自博弈生成无上限样本流，从 `oracle_feats` 尾部直接提取精确对手手牌标签。
+- **在线自博弈监督**：[scripts/train_belief.py](../scripts/train_belief.py) 复用 `VecEnv(include_oracle=True)` 由现役策略自博弈生成无上限样本流，从 `oracle_feats` 末尾 324 维直接提取精确对手手牌标签。
 
-### 5.2 C++20 零拒绝加权确定化与 `RolloutBatch`
+### 5.2 C++20 零拒绝加权确定化、`Batched4SeatActor` 与两阶段连续减半搜索
 - **公开底牌确定性硬约束**：当行动方为农民时，先从公开 `bottom_cards` 与地主已出牌 `played_cards[ll]` 推导出 100% 必定仍在地主手中的下界 $\text{known\_ll}[r] = \min(\max(0, \text{bottom}[r] - \text{played}_{\text{LL}}[r]), \text{unseen}[r])$ 并先行锁入地主模拟手牌，仅对剩余真正未知牌池做采样。
 - **单遍 $O(N_{\text{unseen}})$ 零拒绝采样（`sample_belief_worlds`）**：将剩余未知牌逐张分配给仍有空位的对手 $j$，抽样权重采用剩余容量比例修正：
   $$w_j = \max(10^{-4},\; q_{r,j}) \cdot \frac{c_j}{\text{init\_rem}_j}$$
   严格保证 **100% 牌张守恒**、**三家精确余牌数**与**均匀先验下的精确超几何退化**，且避免对剩余张数做二次加权。
-- **批量前瞻与静态线程池（`RolloutBatch`）**：
-  - 根节点由 `SeatActor` 先验概率筛选 Top-$K$ 候选动作（累计质量达 `top_p=0.98`，且当 Top-1 概率 $\ge 0.92$ 且未进入残局时自适应跳过搜索以节省延迟）；
-  - $K$ 个候选共享同一批 $W$ 个采样世界（公共随机数 CRN 显著压低动作间胜率差方差），总并行世界数 $M = K \times W$；
-  - 进程级常驻线程池（`SearchThreadPool`，由 Python `atexit` 钩子在解释器正常关闭时释放，规避 Windows `DllMain` 死锁）并行执行世界步进、强制动作快进与特征编码；GPU 端批量执行 $D$ 步有效 `SeatActor` 贪心前瞻，叶子节点对未终局世界调用 `OracleCritic` 评估阵营胜率并按公共世界平均：
+- **4 席位融合批量前瞻（`Batched4SeatActor` + 锁页内存 + 静态线程池）**：
+  - [fiend/models/batched_actor.py](../fiend/models/batched_actor.py) 将 4 个 `SeatActor` 权重预转为 BF16 并堆叠为 `[4, ...]` 张量；每 ply 仅做一次锁页 H2D 传输、一次特征解包、纯 CPU 席位分桶（零 `torch.nonzero` 隐式同步）、一次 `[4, ...]` `cuBLAS bmm` + 批量 `SDPA`（4 席位 Pre-LN Transformer 单 ply 仅 **`5.78 ms`**，比 4× `nn.GRU-2L` 快 **5.3×**）以及一次 D2H 同步；
+  - 进程级常驻线程池（`SearchThreadPool`，通过 Python `atexit` 钩子在解释器正常关闭时释放，规避 Windows `DllMain` 死锁）并行执行 C++ 世界步进与特征编码。
+- **两阶段连续减半搜索（Successive Halving）**：
+  - 当 Top-1 策略概率 $\ge 0.92$ 且未进入残局时自适应跳过搜索；
+  - 当候选数 $> 3$ 时，Stage 1 用 `(K=12, W=16, D=4)` 宽扫全候选，淘汰明显劣着后将算力集中到前 3 名决赛候选跑 Stage 2 `(W=64, D=8)`（公共随机数 CRN 显著压低动作间方差），按融合打分选出最优解：
     $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln P_\theta(a_k \mid s)$$
-  - **算力与复杂度特性**：总工作量随深度 $D$ 严格线性增长（每 ply 需一次 GPU→CPU 同步与 C++ 步进），随宽度 $W$ 在 GPU 上呈显著亚线性扩展；默认 `(K=8, W=64, D=8, EG=28)` 在 RTX 5070 Ti 上单次搜索实测仅 **~101 ms**。
+  - 在 RTX 5070 Ti 上，v2 大模型（`6.26M` 参数、`L=64`）全流程搜索单次仅 **`54.7 ms`**（全步均值 **`12.2 ms`**）。
 
 ### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`）
-- 当四家总余牌 $\le 28$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。
-- 内置 **65,536 槽时间戳置换表**（56-bit 物理手牌哈希异或桌面元数据）、一步清空直胜剪枝、强制唯一动作零分支快进以及炸弹/长牌/少王优先着法排序，支持单步精确残局求解。
+- 当四家总余牌 $\le 32$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。
+- 采用 **72 字节零堆分配 POD `EndgameBoard`** 与 **64 层预分配动作缓冲**（彻底消除递归拷贝 `GameState::history` 的堆分配开销），内置 **131,072 槽时间戳置换表**（记录最佳反制着法 `best_sig` 用于着法重排）、杀手启发式（Killer Moves）、历史启发式、一步清空直胜剪枝与残牌队友放走优先排序。

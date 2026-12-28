@@ -145,6 +145,8 @@ class AIInspector:
 
         if ckpt_path:
             bundle = load_checkpoint_bundle(ckpt_path, device=self.device, belief_ckpt=belief_ckpt)
+            if "history_window" in bundle.payload:
+                self.history_window = int(bundle.payload["history_window"])
             if bundle.actors:
                 self.actors = bundle.actors
                 self.has_neural_play = True
@@ -166,11 +168,13 @@ class AIInspector:
             self.has_belief_net = True
 
         if use_search and self.has_neural_play and self.has_neural_critic and self.critic is not None:
+            eff_cfg = search_cfg or BeliefSearchConfig(history_window=self.history_window)
+            eff_cfg.history_window = self.history_window
             self.search_engine = BeliefSearchEngine(
                 self.actors,
                 self.critic,
                 belief_net=self.belief_net,
-                cfg=search_cfg or BeliefSearchConfig(history_window=history_window),
+                cfg=eff_cfg,
                 device=self.device,
             )
 
