@@ -29,6 +29,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--history-layers", type=int, default=2)
     p.add_argument("--backbone-dim", type=int, default=512)
     p.add_argument("--num-res-blocks", type=int, default=3)
+    p.add_argument("--use-aux-belief", action="store_true", help="Enable KataGo-style Auxiliary Belief Head on SeatActor")
+    p.add_argument("--aux-coef", type=float, default=0.25, help="Weight on auxiliary opponent belief + bomb loss")
+    p.add_argument("--aux-ramp-updates", type=int, default=30, help="Linearly ramp aux_coef over initial updates")
+    p.add_argument("--aux-warmup-rollouts", type=int, default=2, help="Stage-0 frozen-backbone aux head warmup rollouts")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on actors and critic")
     p.add_argument("--max-voluntary-wild", type=int, default=4)
     p.add_argument("--standard-bid-prob", type=float, default=0.0, help="Fraction of STANDARD bidding episodes (0.0=RANDOM, 0.8=80% STANDARD)")
@@ -64,7 +68,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-std-ckpt", type=str, default="", help="Reference checkpoint for STANDARD 4-seat eval (e.g. bid_joint_v2)")
     p.add_argument("--eval-vs-heuristic", action="store_true", help="Also run legacy Duplicate Eval vs HeuristicBot (anchor 1000.0)")
     p.add_argument("--eval-vs-random", action="store_true", help="Also run Duplicate Eval vs RandomBot")
-    p.add_argument("--resume", type=str, default="", help="Optional checkpoint path to resume from")
+    p.add_argument("--resume", type=str, default="", help="Optional checkpoint path to resume from (keeps optimizer & step)")
+    p.add_argument("--warmstart", type=str, default="", help="Optional checkpoint to warm-start weights from (resets LR/step; supports adding aux heads)")
+    p.add_argument("--preseed-pool", type=str, default="", help="Comma-separated checkpoint paths to pre-seed HistoricalOpponentPool")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--no-bf16", action="store_true")
@@ -116,6 +122,9 @@ def main() -> None:
         num_res_blocks=args.num_res_blocks,
         history_arch=args.history_arch,
         history_layers=args.history_layers,
+        use_aux_belief=args.use_aux_belief,
+        aux_coef=args.aux_coef,
+        aux_ramp_updates=args.aux_ramp_updates,
         checkpoint_dir=str(ckpt_dir / "pool"),
         log_dir=str(log_dir),
     )
@@ -127,7 +136,22 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
 
     trainer = CTDEPPOTrainer(cfg)
-    if args.resume:
+    if args.warmstart:
+        preseed_list = [p.strip() for p in args.preseed_pool.split(",") if p.strip()]
+        ws_info = trainer.warmstart_from_checkpoint(args.warmstart, preseed_pool_paths=preseed_list)
+        print(
+            f"[WarmStart] Loaded weights from {args.warmstart} "
+            f"(new_keys={ws_info['missing_keys']}, pool_seeded={ws_info['pool_seeded']})",
+            flush=True,
+        )
+        if cfg.use_aux_belief and args.aux_warmup_rollouts > 0:
+            wm = trainer.warmup_aux_heads(num_rollouts=args.aux_warmup_rollouts, epochs=4, lr=1e-3)
+            print(
+                f"[AuxWarmup] Done in {wm['aux_warmup/sec']:.1f}s | "
+                f"nll_gain={wm['aux_warmup/nll_gain']:+.4f} | bomb_f1={wm['aux_warmup/bomb_f1']:.3f}",
+                flush=True,
+            )
+    elif args.resume:
         trainer.load_checkpoint(args.resume, load_optimizers=True, reload_pool=True)
         print(
             f"[Resume] Loaded {args.resume} at update={trainer.update_count}, "
@@ -218,6 +242,11 @@ def main() -> None:
             rem_upd = max(0, args.total_updates - trainer.update_count)
             eta_h = (elap_h / max(1, trainer.update_count)) * rem_upd
 
+            aux_str = (
+                f" | Aux(g={all_m.get('aux/nll_gain', 0.0):+.3f},bF1={all_m.get('aux/bomb_f1', 0.0):.2f},w={all_m.get('aux/coef', 0.0):.2f})"
+                if cfg.use_aux_belief
+                else ""
+            )
             print(
                 f"[Upd {trainer.update_count:04d}/{args.total_updates} | {elap_h:4.2f}h (ETA {eta_h:4.2f}h) | "
                 f"Steps {step/1e6:6.2f}M | Roll {all_m['perf/rollout_sec']:.1f}s Upd {all_m['perf/update_sec']:.1f}s ({eff_sps/1e3:.1f}k/s)] "
@@ -225,7 +254,7 @@ def main() -> None:
                 f"LL_WR={all_m.get('train/selfplay_landlord_win_rate', 0.0)*100:4.1f}% | "
                 f"Ent={ent_str} KL={kl_avg:.4f} | "
                 f"W>=2(ent={w2_ent:.3f}, burn={w2_burn:4.1f}%) | "
-                f"maxA={int(all_m.get('diag/max_actions_seen', 0))} tau={prior_tau:.2f}",
+                f"maxA={int(all_m.get('diag/max_actions_seen', 0))} tau={prior_tau:.2f}{aux_str}",
                 flush=True,
             )
 

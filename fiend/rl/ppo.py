@@ -79,6 +79,9 @@ class PPOConfig:
     history_arch: str = "gru"
     history_layers: int = 1
     history_heads: int = 4
+    use_aux_belief: bool = False
+    aux_coef: float = 0.25
+    aux_ramp_updates: int = 30
 
     # System
     device: str = "cuda"
@@ -107,9 +110,11 @@ class CTDEPPOTrainer:
             history_layers=cfg.history_layers,
             history_heads=cfg.history_heads,
             max_history_window=max(64, cfg.history_window),
+            use_aux_belief=cfg.use_aux_belief,
         )
+        frozen_kw = dict(actor_kw, use_aux_belief=False)
         self.actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
-        self.frozen_actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
+        self.frozen_actors: List[SeatActor] = [SeatActor(**frozen_kw).to(self.device) for _ in range(4)]
         for fa in self.frozen_actors:
             fa.eval()
             for p in fa.parameters():
@@ -503,7 +508,16 @@ class CTDEPPOTrainer:
             kl_sum = 0.0
             clip_sum = 0.0
             gnorm_sum = 0.0
+            aux_nll_sum = 0.0
+            aux_gain_sum = 0.0
+            aux_bf1_sum = 0.0
             n_batches = 0
+
+            eff_aux_coef = (
+                self.cfg.aux_coef * min(1.0, (self.update_count + 1) / float(max(1, self.cfg.aux_ramp_updates)))
+                if self.cfg.use_aux_belief
+                else 0.0
+            )
 
             for _epoch in range(self.cfg.actor_epochs):
                 for mb in buf.iter_action_budgeted_minibatches(
@@ -514,21 +528,41 @@ class CTDEPPOTrainer:
                 ):
                     opt.zero_grad(set_to_none=True)
                     with amp_ctx:
-                        new_lp, norm_ent = actor.evaluate_actions(
-                            state_feats=mb.state_feats,
-                            history_raw=mb.history_raw,
-                            history_lens=mb.history_lens,
-                            raw_actions=mb.raw_actions,
-                            hands=mb.hands,
-                            env_ids=mb.env_ids,
-                            offsets=mb.offsets,
-                            chosen_local=mb.chosen_actions,
-                            logic_group_ids=mb.logic_group_ids,
-                            action_group_counts=mb.action_group_counts,
-                            group_env_ids=mb.group_env_ids,
-                            num_logic_groups=mb.num_logic_groups,
-                            prior_tau=prior_tau,
-                        )
+                        if self.cfg.use_aux_belief:
+                            new_lp, norm_ent, aux_loss, aux_m = actor.evaluate_actions_with_aux(
+                                state_feats=mb.state_feats,
+                                oracle_feats=mb.oracle_feats,
+                                history_raw=mb.history_raw,
+                                history_lens=mb.history_lens,
+                                raw_actions=mb.raw_actions,
+                                hands=mb.hands,
+                                env_ids=mb.env_ids,
+                                offsets=mb.offsets,
+                                chosen_local=mb.chosen_actions,
+                                logic_group_ids=mb.logic_group_ids,
+                                action_group_counts=mb.action_group_counts,
+                                group_env_ids=mb.group_env_ids,
+                                num_logic_groups=mb.num_logic_groups,
+                                prior_tau=prior_tau,
+                            )
+                        else:
+                            new_lp, norm_ent = actor.evaluate_actions(
+                                state_feats=mb.state_feats,
+                                history_raw=mb.history_raw,
+                                history_lens=mb.history_lens,
+                                raw_actions=mb.raw_actions,
+                                hands=mb.hands,
+                                env_ids=mb.env_ids,
+                                offsets=mb.offsets,
+                                chosen_local=mb.chosen_actions,
+                                logic_group_ids=mb.logic_group_ids,
+                                action_group_counts=mb.action_group_counts,
+                                group_env_ids=mb.group_env_ids,
+                                num_logic_groups=mb.num_logic_groups,
+                                prior_tau=prior_tau,
+                            )
+                            aux_loss = None
+                            aux_m = None
 
                     log_ratio = (new_lp - mb.old_log_probs).clamp(-20.0, 20.0)
                     ratio = torch.exp(log_ratio)
@@ -539,6 +573,8 @@ class CTDEPPOTrainer:
                     policy_loss = -torch.min(surr1, surr2).mean()
                     entropy_loss = norm_ent.mean()
                     loss = policy_loss - cur_ent_coef * entropy_loss
+                    if aux_loss is not None and eff_aux_coef > 0.0:
+                        loss = loss + eff_aux_coef * aux_loss
 
                     loss.backward()
                     gnorm = float(nn.utils.clip_grad_norm_(actor.parameters(), self.cfg.max_grad_norm))
@@ -553,6 +589,10 @@ class CTDEPPOTrainer:
                     kl_sum += float(approx_kl.item())
                     clip_sum += float(clip_frac.item())
                     gnorm_sum += gnorm
+                    if aux_m is not None:
+                        aux_nll_sum += aux_m["aux_own_nll"]
+                        aux_gain_sum += aux_m["aux_nll_gain"]
+                        aux_bf1_sum += aux_m["aux_bomb_f1"]
                     n_batches += 1
 
             if n_batches > 0:
@@ -563,6 +603,14 @@ class CTDEPPOTrainer:
                 metrics[f"{tag}/clip_frac"] = clip_sum / n_batches
                 metrics[f"{tag}/grad_norm"] = gnorm_sum / n_batches
                 metrics[f"{tag}/minibatches"] = float(n_batches / self.cfg.actor_epochs)
+                if self.cfg.use_aux_belief:
+                    metrics[f"{tag}/aux_own_nll"] = aux_nll_sum / n_batches
+                    metrics[f"{tag}/aux_nll_gain"] = aux_gain_sum / n_batches
+                    metrics[f"{tag}/aux_bomb_f1"] = aux_bf1_sum / n_batches
+        if self.cfg.use_aux_belief:
+            metrics["aux/coef"] = eff_aux_coef
+            metrics["aux/nll_gain"] = sum(metrics.get(f"{s}/aux_nll_gain", 0.0) for s in SEAT_NAMES) / 4.0
+            metrics["aux/bomb_f1"] = sum(metrics.get(f"{s}/aux_bomb_f1", 0.0) for s in SEAT_NAMES) / 4.0
 
         # 2. Update shared BCE OracleCritic on pure self-play samples across all 4 seats
         oracle_list, hist_list, hlen_list, ptgt_list, pold_list = [], [], [], [], []
@@ -681,6 +729,114 @@ class CTDEPPOTrainer:
             p,
         )
 
+    def warmstart_from_checkpoint(
+        self,
+        path: str | Path,
+        preseed_pool_paths: Optional[List[str | Path]] = None,
+    ) -> Dict[str, int]:
+        """Load pre-trained actor/critic weights with strict=False (allowing new aux heads) and reset schedule."""
+        payload = torch.load(path, map_location=self.device, weights_only=True)
+        missing_total = 0
+        for a, sd in zip(self.actors, payload["actors"]):
+            res = self._raw_mod(a).load_state_dict(sd, strict=False)
+            missing_total += len(res.missing_keys)
+        if "critic" in payload:
+            self._raw_mod(self.critic).load_state_dict(payload["critic"], strict=True)
+
+        self.update_count = 0
+        self.total_decision_steps = 0
+        self.total_raw_steps = 0
+        self.active_prior_tau = self.current_prior_tau()
+
+        seeded = 0
+        for pp in (preseed_pool_paths or []):
+            if self.pool.add_from_checkpoint_path(pp):
+                seeded += 1
+        return {"missing_keys": missing_total, "pool_seeded": seeded}
+
+    def warmup_aux_heads(
+        self,
+        num_rollouts: int = 2,
+        epochs: int = 4,
+        batch_size: int = 512,
+        lr: float = 1e-3,
+    ) -> Dict[str, float]:
+        """Stage 0: Warm up only the lightweight aux_* linear heads with frozen backbones (zero policy shock)."""
+        assert self.cfg.use_aux_belief, "warmup_aux_heads requires use_aux_belief=True"
+        t0 = time.perf_counter()
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_bf16)
+
+        # Collect fresh self-play transitions across all 4 seats
+        seat_s = [[] for _ in range(4)]
+        seat_o = [[] for _ in range(4)]
+        seat_h = [[] for _ in range(4)]
+        seat_hl = [[] for _ in range(4)]
+        for _ in range(max(1, num_rollouts)):
+            self.collect_rollout()
+            for s in range(4):
+                buf = self.buffers[s]
+                if len(buf) > 0:
+                    seat_s[s].append(buf.state_feats.copy())
+                    seat_o[s].append(buf.oracle_feats.copy())
+                    seat_h[s].append(buf.history_raw.copy())
+                    seat_hl[s].append(buf.history_lens.copy())
+        # Don't count Stage 0 warmup steps against main PPO annealing
+        self.total_decision_steps = 0
+        self.total_raw_steps = 0
+
+        gains = []
+        bf1s = []
+        for s in range(4):
+            if not seat_s[s]:
+                continue
+            sf_all = np.concatenate(seat_s[s], axis=0)
+            of_all = np.concatenate(seat_o[s], axis=0)
+            hr_all = np.concatenate(seat_h[s], axis=0)
+            hl_all = np.concatenate(seat_hl[s], axis=0)
+
+            actor = self._raw_mod(self.actors[s])
+            actor.eval()
+            aux_params = [
+                p for name, p in actor.named_parameters()
+                if name.startswith("aux_")
+            ]
+            aux_opt = torch.optim.AdamW(aux_params, lr=lr, weight_decay=1e-4)
+
+            # Precompute frozen backbone features once (super fast!)
+            n_tot = len(sf_all)
+            bb_chunks = []
+            with torch.no_grad(), amp_ctx:
+                for st_i in range(0, n_tot, batch_size):
+                    sl = slice(st_i, min(n_tot, st_i + batch_size))
+                    bb = actor.encode_backbone(
+                        torch.from_numpy(sf_all[sl]).to(self.device, non_blocking=True),
+                        torch.from_numpy(hr_all[sl]).to(self.device, non_blocking=True),
+                        torch.from_numpy(hl_all[sl]).to(self.device, non_blocking=True),
+                    )
+                    bb_chunks.append(bb.float().cpu())
+            bb_all = torch.cat(bb_chunks, dim=0)
+
+            last_m = {"aux_nll_gain": 0.0, "aux_bomb_f1": 0.0}
+            for _ep in range(epochs):
+                perm = self.rng.permutation(n_tot)
+                for st_i in range(0, n_tot, batch_size):
+                    idx = perm[st_i : st_i + batch_size]
+                    bb_t = bb_all[idx].to(self.device, non_blocking=True)
+                    of_t = torch.from_numpy(of_all[idx]).to(self.device, non_blocking=True)
+                    aux_opt.zero_grad(set_to_none=True)
+                    aux_loss, last_m = actor.compute_aux_belief_loss(bb_t, of_t)
+                    aux_loss.backward()
+                    nn.utils.clip_grad_norm_(aux_params, 1.0)
+                    aux_opt.step()
+            gains.append(last_m["aux_nll_gain"])
+            bf1s.append(last_m["aux_bomb_f1"])
+
+        return {
+            "aux_warmup/sec": time.perf_counter() - t0,
+            "aux_warmup/nll_gain": float(np.mean(gains)) if gains else 0.0,
+            "aux_warmup/bomb_f1": float(np.mean(bf1s)) if bf1s else 0.0,
+        }
+
     def load_checkpoint(
         self,
         path: str | Path,
@@ -689,7 +845,7 @@ class CTDEPPOTrainer:
     ) -> None:
         payload = torch.load(path, map_location=self.device, weights_only=True)
         for a, sd in zip(self.actors, payload["actors"]):
-            self._raw_mod(a).load_state_dict(sd)
+            self._raw_mod(a).load_state_dict(sd, strict=False)
         self._raw_mod(self.critic).load_state_dict(payload["critic"])
         if load_optimizers and "actor_opts" in payload:
             for o, sd in zip(self.actor_opts, payload["actor_opts"]):

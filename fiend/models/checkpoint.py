@@ -66,6 +66,7 @@ def build_actor_from_state_dict(
     hist_dim = int(sd["history_encoder.proj.0.weight"].shape[0])
     state_dim = int(in_dim) - hist_dim
     hkw = _infer_history_kwargs(sd, state_dim=state_dim, meta=meta)
+    use_aux_belief = ("aux_own_head.weight" in sd) or bool(meta.get("use_aux_belief", False) if meta else False)
 
     actor = SeatActor(
         state_dim=state_dim,
@@ -73,6 +74,7 @@ def build_actor_from_state_dict(
         backbone_dim=int(backbone_dim),
         embed_dim=embed_dim,
         num_res_blocks=num_res_blocks,
+        use_aux_belief=use_aux_belief,
         **hkw,
     ).to(device)
     actor.load_state_dict(sd, strict=True)

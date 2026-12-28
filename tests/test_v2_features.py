@@ -277,3 +277,53 @@ def test_ctde_ppo_mixed_standard_bidding_and_transformer_smoke():
         bundle = load_checkpoint_bundle(ckpt_p, device=cfg.device)
         assert bundle.actors[0].history_encoder.arch == "transformer"
         assert bundle.actors[0].state_dim == STATE_FEAT_DIM
+
+
+def test_seat_actor_aux_belief_warmstart_and_batched_compat():
+    from fiend.models.batched_actor import Batched4SeatActor
+    from fiend.rl import CTDEPPOTrainer, PPOConfig
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Create a base non-aux checkpoint (like fiend_v2/latest.pt)
+        base_cfg = PPOConfig(
+            num_envs=8, num_threads=2, history_window=32, standard_bid_prob=0.8,
+            steps_per_seat=32, actor_epochs=1, critic_epochs=1,
+            hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1,
+            history_arch="transformer", history_layers=2, use_aux_belief=False,
+            device=device, use_bf16=(device == "cuda"),
+            checkpoint_dir=str(Path(td) / "pool_base"), log_dir=str(Path(td) / "runs_base"),
+        )
+        base_tr = CTDEPPOTrainer(base_cfg)
+        base_ckpt = Path(td) / "base.pt"
+        base_tr.save_checkpoint(base_ckpt)
+
+        # 2. Warm-start an aux-belief trainer from base_ckpt + pre-seed pool + Stage-0 warmup + PPO update
+        aux_cfg = PPOConfig(
+            num_envs=8, num_threads=2, history_window=32, standard_bid_prob=0.8,
+            steps_per_seat=32, actor_epochs=1, critic_epochs=1,
+            hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1,
+            history_arch="transformer", history_layers=2,
+            use_aux_belief=True, aux_coef=0.25, aux_ramp_updates=5,
+            prior_tau_start=0.0, prior_tau_end=0.0,
+            device=device, use_bf16=(device == "cuda"),
+            checkpoint_dir=str(Path(td) / "pool_aux"), log_dir=str(Path(td) / "runs_aux"),
+        )
+        aux_tr = CTDEPPOTrainer(aux_cfg)
+        ws = aux_tr.warmstart_from_checkpoint(base_ckpt, preseed_pool_paths=[base_ckpt])
+        assert ws["missing_keys"] > 0 and ws["pool_seeded"] == 1
+
+        wm = aux_tr.warmup_aux_heads(num_rollouts=1, epochs=2, batch_size=32, lr=1e-3)
+        assert np.isfinite(wm["aux_warmup/nll_gain"])
+
+        tau, _ = aux_tr.collect_rollout()
+        um = aux_tr.update(tau)
+        assert np.isfinite(um["aux/nll_gain"]) and np.isfinite(um["critic/bce_loss"])
+
+        # 3. Verify saving, auto-reloading, and Batched4SeatActor compatibility
+        aux_ckpt = Path(td) / "aux.pt"
+        aux_tr.save_checkpoint(aux_ckpt)
+        bundle = load_checkpoint_bundle(aux_ckpt, device=device)
+        assert bundle.actors[0].use_aux_belief is True
+        ba = Batched4SeatActor(bundle.actors).to(device).eval()
+        assert ba.state_dim == STATE_FEAT_DIM

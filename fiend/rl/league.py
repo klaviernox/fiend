@@ -77,9 +77,23 @@ class HistoricalOpponentPool:
         idx = int(self.rng.integers(len(self.snapshots)))
         snap = self.snapshots[idx]
         for dst, sd in zip(target_actors, snap.seat_state_dicts):
-            getattr(dst, "_orig_mod", dst).load_state_dict(sd)
+            getattr(dst, "_orig_mod", dst).load_state_dict(sd, strict=False)
             dst.eval()
         return snap.step, snap.prior_tau
+
+    def add_from_checkpoint_path(self, ckpt_path: str | Path) -> bool:
+        """Pre-seed pool in memory from an existing saved checkpoint file (e.g. warm-start anchor)."""
+        p = Path(ckpt_path)
+        if not p.exists():
+            return False
+        payload = torch.load(p, map_location="cpu", weights_only=True)
+        if "actors" not in payload or len(payload["actors"]) != 4:
+            return False
+        step = int(payload.get("total_decision_steps", payload.get("step", 0)))
+        tau = float(payload.get("active_prior_tau", payload.get("prior_tau", 0.0)))
+        cpu_dicts = [{k: v.detach().cpu().clone() for k, v in sd.items()} for sd in payload["actors"]]
+        self.snapshots.append(PoolSnapshot(step=step, seat_state_dicts=cpu_dicts, prior_tau=tau))
+        return True
 
     def reload_from_dir(self, max_step: Optional[int] = None) -> int:
         """Reload up to `max_size` historical snapshots (<= max_step) from `checkpoint_dir`."""

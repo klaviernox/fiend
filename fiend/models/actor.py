@@ -6,13 +6,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fiend import ACTION_FEAT_DIM, STATE_FEAT_DIM
+from fiend import ACTION_FEAT_DIM, STATE_FEAT_DIM, THERMO_DIM
 from fiend.models.features import HISTORY_FEAT_DIM, ActionFeatureUnpacker, HistoryFeatureUnpacker
 from fiend.models.ragged import (
     normalized_logical_marginal_entropy,
     segmented_log_softmax,
     segmented_sample,
 )
+
+_OPP_HANDS_DIM = 3 * THERMO_DIM  # 324
 
 
 class ResMLPBlock(nn.Module):
@@ -182,10 +184,12 @@ class SeatActor(nn.Module):
         history_heads: int = 4,
         max_history_window: int = 64,
         history_slice_window: Optional[int] = None,
+        use_aux_belief: bool = False,
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
+        self.use_aux_belief = use_aux_belief
         self.model_config: Dict[str, Any] = {
             "state_dim": state_dim,
             "action_dim": action_dim,
@@ -198,6 +202,7 @@ class SeatActor(nn.Module):
             "history_heads": history_heads,
             "max_history_window": max_history_window,
             "history_slice_window": history_slice_window,
+            "use_aux_belief": use_aux_belief,
         }
 
         self.history_encoder = HistoryEncoder(
@@ -241,7 +246,17 @@ class SeatActor(nn.Module):
         nn.init.orthogonal_(self.score_head[-1].weight, gain=0.01)
         nn.init.zeros_(self.score_head[-1].bias)
 
-    def encode_state(
+        # Optional KataGo-style Auxiliary Belief Heads (training-only, 0 ms inference overhead)
+        if use_aux_belief:
+            self.aux_norm = nn.LayerNorm(backbone_dim)
+            self.aux_own_head = nn.Linear(backbone_dim, 15 * 3)
+            self.aux_bomb_head = nn.Linear(backbone_dim, 3 * 13)
+            nn.init.orthogonal_(self.aux_own_head.weight, gain=0.1)
+            nn.init.zeros_(self.aux_own_head.bias)
+            nn.init.orthogonal_(self.aux_bomb_head.weight, gain=0.1)
+            nn.init.constant_(self.aux_bomb_head.bias, -2.5)  # ~7% initial bomb prior
+
+    def encode_backbone(
         self,
         state_feats: torch.Tensor,
         history_raw: torch.Tensor,
@@ -254,7 +269,69 @@ class SeatActor(nn.Module):
         x = self.state_in(x)
         for blk in self.res_blocks:
             x = blk(x)
-        return self.state_out(x)  # [B, embed_dim]
+        return x  # [B, backbone_dim]
+
+    def encode_state(
+        self,
+        state_feats: torch.Tensor,
+        history_raw: torch.Tensor,
+        history_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.state_out(self.encode_backbone(state_feats, history_raw, history_lens))  # [B, embed_dim]
+
+    def compute_aux_belief_loss(
+        self,
+        backbone_h: torch.Tensor,
+        oracle_feats: torch.Tensor,
+        bomb_loss_weight: float = 0.5,
+        bomb_pos_weight: float = 6.0,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Compute KataGo-style auxiliary opponent ownership NLL + bomb BCE directly from backbone_h."""
+        assert self.use_aux_belief, "compute_aux_belief_loss requires use_aux_belief=True"
+        h = self.aux_norm(backbone_h)
+        own_logits = self.aux_own_head(h).view(-1, 15, 3).to(torch.float32)
+        bomb_logits = self.aux_bomb_head(h).view(-1, 3, 13).to(torch.float32)
+
+        # Decode ground-truth opponent hands [B, 3, 15] from last 324 columns of oracle_feats
+        opp_thermo = oracle_feats[:, -_OPP_HANDS_DIM:].view(-1, 3, 108)
+        nat = opp_thermo[:, :, :104].view(-1, 3, 13, 8).sum(dim=-1)
+        sj = opp_thermo[:, :, 104:106].sum(dim=-1, keepdim=True)
+        bj = opp_thermo[:, :, 106:108].sum(dim=-1, keepdim=True)
+        true_opp = torch.cat([nat, sj, bj], dim=-1).round().to(torch.float32)  # [B, 3, 15]
+
+        # 1. Card-weighted Multinomial Ownership NLL
+        log_q = F.log_softmax(own_logits, dim=-1)  # [B, 15, 3]
+        y_brj = true_opp.permute(0, 2, 1)          # [B, 15, 3]
+        total_unseen = y_brj.sum().clamp(min=1.0)
+        own_nll = -(y_brj * log_q).sum() / total_unseen
+
+        # 2. Sparse 4+ Bomb Binary Cross-Entropy (pos_weight balances ~3-4% positive rate)
+        true_bomb = (true_opp[:, :, :13] >= 4.0).to(torch.float32)
+        pw = torch.tensor(bomb_pos_weight, dtype=torch.float32, device=bomb_logits.device)
+        bomb_bce = F.binary_cross_entropy_with_logits(bomb_logits, true_bomb, pos_weight=pw)
+
+        aux_loss = own_nll + bomb_loss_weight * bomb_bce
+
+        with torch.no_grad():
+            rem_bj = true_opp.sum(dim=-1)  # [B, 3]
+            unif_q = (rem_bj / rem_bj.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-6)
+            unif_nll = -(y_brj * torch.log(unif_q).unsqueeze(1)).sum() / total_unseen
+
+            pred_b = torch.sigmoid(bomb_logits) >= 0.5
+            true_b = true_bomb >= 0.5
+            tp = float((pred_b & true_b).sum().item())
+            fp = float((pred_b & (~true_b)).sum().item())
+            fn = float(((~pred_b) & true_b).sum().item())
+            prec = tp / max(1.0, tp + fp)
+            rec = tp / max(1.0, tp + fn)
+            f1 = 2.0 * prec * rec / max(1e-8, prec + rec)
+
+        return aux_loss, {
+            "aux_own_nll": float(own_nll.item()),
+            "aux_nll_gain": float((unif_nll - own_nll).item()),
+            "aux_bomb_bce": float(bomb_bce.item()),
+            "aux_bomb_f1": f1,
+        }
 
     def score_actions(
         self,
@@ -357,3 +434,34 @@ class SeatActor(nn.Module):
             probs, logic_group_ids, group_env_ids, num_logic_groups
         )
         return chosen_lp, norm_ent
+
+    def evaluate_actions_with_aux(
+        self,
+        state_feats: torch.Tensor,
+        oracle_feats: torch.Tensor,
+        history_raw: torch.Tensor,
+        history_lens: torch.Tensor,
+        raw_actions: torch.Tensor,
+        hands: torch.Tensor,
+        env_ids: torch.Tensor,
+        offsets: torch.Tensor,
+        chosen_local: torch.Tensor,
+        logic_group_ids: torch.Tensor,
+        action_group_counts: torch.Tensor,
+        group_env_ids: torch.Tensor,
+        num_logic_groups: torch.Tensor,
+        prior_tau: float = 0.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
+        """Single-pass PPO + Auxiliary Belief evaluation sharing `encode_backbone`."""
+        B = state_feats.shape[0]
+        backbone_h = self.encode_backbone(state_feats, history_raw, history_lens)
+        z_s = self.state_out(backbone_h)
+        eff_logits = self.score_actions(z_s, raw_actions, hands, env_ids, action_group_counts, prior_tau=prior_tau)
+        log_probs, probs = segmented_log_softmax(eff_logits, env_ids, B)
+        chosen_global = offsets[:-1].to(torch.long) + chosen_local.to(torch.long)
+        chosen_lp = log_probs[chosen_global]
+        norm_ent = normalized_logical_marginal_entropy(
+            probs, logic_group_ids, group_env_ids, num_logic_groups
+        )
+        aux_loss, aux_m = self.compute_aux_belief_loss(backbone_h, oracle_feats)
+        return chosen_lp, norm_ent, aux_loss, aux_m
