@@ -59,6 +59,7 @@ flowchart LR
 ### 3.1 `SeatActor`（Split-Encoder，v1 `2.56M` / v2 `6.26M` 参数）
 - 按相对地主位置拆分为 4 个独立策略网络与独立优化器（`Landlord / Down / Across / Up`）。
 - **`StateBackbone`（每步 1 次）**：`HistoryEncoder`（v1 为 1 层 `GRU(128, L=24)`；v2 升级为 **2 层 Pre-LN Transformer (`d=128, 4 heads, L=64`)**，利用右对齐相对步距位置编码 + `[CLS]` 池化 + PyTorch `SDPA`）+ Pre-LN `ResMLP`（v1 为 3 层 `512d`，v2 扩容为 **4 层 `768d`**）提取状态嵌入 $z_s \in \mathbb{R}^{256}$。
+- **可选 KataGo 风格辅助信念头（`use_aux_belief`，训练期正则、推理期 0 ms 开销）**：在共享 `StateBackbone` 后挂载轻量线性头预测对手暗牌归属 `[B, 15, 3]`（牌张加权多项 NLL）与三家炸弹分布 `[B, 3, 13]`（正样本加权 BCE），仅在 PPO 训练期回传梯度重塑主干隐信息表征，推理与搜索热路径默认跳过。
 - **跨代前向兼容**：[fiend/models/checkpoint.py](../fiend/models/checkpoint.py) 自动反推任意 checkpoint 维度并在前向自动做前缀/尾部切片，支持 v1（`802d / L=24 / GRU`）与 v2（`886d / L=64 / Transformer`）在同一个 `VecEnv` 中直接复式对抗。
 - **`ActionHead`（对变长 $N$ 个候选并行执行）**：GPU 实时展开 20B 动作特征 → 2 层 `MLP(256)` 得 $z_a$ → 特征调制融合 $\text{MLP}_{\text{score}}(z_s[e_i] \odot z_a,\ z_a) \to f_\theta(s, a)$。
 - **退火式组内变体数对数先验**：
@@ -104,10 +105,10 @@ flowchart LR
   - [fiend/models/batched_actor.py](../fiend/models/batched_actor.py) 将 4 个 `SeatActor` 权重预转为 BF16 并堆叠为 `[4, ...]` 张量；每 ply 仅做一次锁页 H2D 传输、一次特征解包、纯 CPU 席位分桶（零 `torch.nonzero` 隐式同步）、一次 `[4, ...]` `cuBLAS bmm` + 批量 `SDPA`（4 席位 Pre-LN Transformer 单 ply 仅 **`5.78 ms`**，比 4× `nn.GRU-2L` 快 **5.3×**）以及一次 D2H 同步；
   - 进程级常驻线程池（`SearchThreadPool`，通过 Python `atexit` 钩子在解释器正常关闭时释放，规避 Windows `DllMain` 死锁）并行执行 C++ 世界步进与特征编码。
 - **两阶段连续减半搜索（Successive Halving）**：
-  - 当 Top-1 策略概率 $\ge 0.92$ 且未进入残局时自适应跳过搜索；
-  - 当候选数 $> 3$ 时，Stage 1 用 `(K=12, W=16, D=4)` 宽扫全候选，淘汰明显劣着后将算力集中到前 3 名决赛候选跑 Stage 2 `(W=64, D=8)`（公共随机数 CRN 显著压低动作间方差），按融合打分选出最优解：
-    $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln P_\theta(a_k \mid s)$$
-  - 在 RTX 5070 Ti 上，v2 大模型（`6.26M` 参数、`L=64`）全流程搜索单次仅 **`54.7 ms`**（全步均值 **`12.2 ms`**）。
+  - 当 Top-1 策略概率 $\ge 0.97$ 且未进入残局时自适应跳过搜索；
+  - 当候选数 $> 3$ 时，Stage 1 用 `(K=12, W=16, D=4)` 宽扫全候选，淘汰明显劣着后将算力集中到前 3 名决赛候选跑 Stage 2 `(W=64, D=8)`（公共随机数 CRN 显著压低动作间方差），按截断先验融合打分选出最优解（中盘 $\beta = 0.01$、残局求解占比 $\ge 80\%$ 时降为纯平局打破权重 $\beta_{\text{eg}} = 0.002$，先验下限 $p_{\min} = 0.02$ 避免极低先验漏杀被压制）：
+    $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln \max\!\left(p_{\min},\; P_\theta(a_k \mid s)\right)$$
+  - 在 RTX 5070 Ti 上，v2 大模型（`6.26M` 参数、`L=64`）全流程搜索单次约 **`52.4~56.1 ms`**（全步均值 **`15.1~15.7 ms`**）。
 
 ### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`）
 - 当四家总余牌 $\le 32$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。

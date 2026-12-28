@@ -463,7 +463,9 @@ class JointBidPlayTrainer:
     def load_phase1_play_checkpoint(self, path: str | Path) -> None:
         payload = torch.load(path, map_location=self.device, weights_only=True)
         for a, sd in zip(self.actors, payload["actors"]):
-            a.load_state_dict(sd)
+            res = a.load_state_dict(sd, strict=False)
+            if res.missing_keys:
+                raise RuntimeError(f"Missing actor keys in {path}: {res.missing_keys}")
         if "critic" in payload:
             self.critic.load_state_dict(payload["critic"])
 
