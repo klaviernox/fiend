@@ -43,6 +43,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--anchor-coef", type=float, default=0.12)
     p.add_argument("--aux-coef", type=float, default=0.25)
     p.add_argument("--gate-min-wr", type=float, default=0.505, help="Min 1000-deal RANDOM WR vs base to promote Iter 1 teacher")
+    p.add_argument("--resume-iter1", action="store_true", help="Reuse existing Iter 1 shards & checkpoint and jump straight to Iter 2")
+    p.add_argument("--iter2-std-bid-prob", type=float, default=0.50, help="STANDARD bidding ratio during Iter 2 collection (0.50 balances RANDOM+STANDARD)")
+    p.add_argument("--iter2-eg-skip", type=float, default=1.0, help="Endgame skip threshold in Iter 2 (1.0 searches all >=2-move endgames)")
     p.add_argument("--seed", type=int, default=6026)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--no-bf16", action="store_true")
@@ -98,82 +101,95 @@ def main() -> None:
     # =========================================================================
     iter1_dir = _REPO_ROOT / "checkpoints" / f"{args.run_prefix}_iter1"
     iter1_shards_dir = iter1_dir / "shards"
-    ccfg1 = DistillCollectConfig(
-        target_samples=args.iter1_samples,
-        shard_size=args.shard_size,
-        num_envs=args.num_envs,
-        num_threads=args.num_threads,
-        history_window=hist_win,
-        standard_bid_prob=0.80,
-        close_lo=0.20,
-        close_hi=0.80,
-        extreme_keep_prob=0.15,
-        skip_threshold=0.90,
-        endgame_skip_threshold=0.995,
-        num_worlds=32,
-        rollout_depth=6,
-        seed=args.seed,
-        device=str(device),
-        use_bf16=use_bf16,
-    )
-    print(
-        f"=============================================================\n"
-        f"  EXPERT ITERATION ROUND 1: {args.iter1_samples} samples ({args.run_prefix}_iter1)\n"
-        f"  Teacher: {args.base_ckpt} + AuxSearchV2 SH(12x12->3x32, D=6, EG=32)\n"
-        f"=============================================================",
-        flush=True,
-    )
-    iter1_shards, stats1 = collect_search_distill_dataset(
-        actors=base_bundle.actors,
-        critic=base_bundle.critic,
-        cfg=ccfg1,
-        bidder=bid_bundle.bidder,
-        log_every=10_000,
-        shard_dir=iter1_shards_dir,
-    )
-    print(
-        f"[Iter 1 Collect Done] {len(iter1_shards)} shards in {stats1['elapsed_sec']/60:.1f}m "
-        f"({stats1['samples_per_sec']:.1f} s/s) | Disagree={stats1['disagree_rate']*100:.1f}% "
-        f"EG={stats1['endgame_rate']*100:.1f}% MeanRegret={stats1['mean_regret']:.4f}",
-        flush=True,
-    )
-
-    tcfg1 = DistillTrainConfig(
-        epochs=args.epochs_iter1,
-        lr=args.lr_iter1,
-        lr_end=args.lr_iter1 * 0.1,
-        midgame_temp=0.02,
-        endgame_temp=0.01,
-        use_search_comb_target=True,
-        regret_scale=20.0,
-        regret_max_weight=6.0,
-        anchor_coef=args.anchor_coef,
-        aux_coef=args.aux_coef,
-        val_frac=0.05,
-        seed=args.seed,
-        device=str(device),
-        use_bf16=use_bf16,
-    )
-    print("\n--- Iter 1 Distillation Training ---", flush=True)
-    stu1_bundle = load_checkpoint_bundle(args.base_ckpt, device=device)
-    m1 = train_search_distillation_shards(stu1_bundle.actors, [(p, 1.0) for p in iter1_shards], tcfg1)
     ckpt1 = iter1_dir / "latest.pt"
-    _save_distilled_ckpt(ckpt1, base_bundle, stu1_bundle.actors, hist_win, m1)
 
-    bot_iter1 = NeuralPolicyBot(stu1_bundle.actors, device=device, greedy=True, use_bf16=use_bf16, name=f"{args.run_prefix}_iter1")
-    print("\n--- Iter 1 Unseen 1000d RANDOM vs fiend_v2_aux ---", flush=True)
-    r1 = ev_rand.evaluate(bot_iter1, bot_base, num_deals=1000, base_seed=955000, anchor_elo_b=1439.7)
-    print(r1.summary(), flush=True)
-    print("--- Iter 1 Unseen 500d STANDARD vs fiend_v2_aux ---", flush=True)
-    s1 = ev_std.evaluate(shared_bid, bot_iter1, shared_bid, bot_base, num_deals=500, base_seed=965000)
-    print(s1.summary(), flush=True)
+    if args.resume_iter1 and iter1_shards_dir.exists() and ckpt1.exists():
+        iter1_shards = sorted(iter1_shards_dir.glob("shard_*.pt"))
+        print(
+            f"[Resume] Reusing {len(iter1_shards)} existing Iter 1 shards from {iter1_shards_dir} "
+            f"and checkpoint {ckpt1}",
+            flush=True,
+        )
+        stu1_bundle = load_checkpoint_bundle(ckpt1, device=device)
+        bot_iter1 = NeuralPolicyBot(stu1_bundle.actors, device=device, greedy=True, use_bf16=use_bf16, name=f"{args.run_prefix}_iter1")
+        r1 = ev_rand.evaluate(bot_iter1, bot_base, num_deals=1000, base_seed=955000, anchor_elo_b=1439.7)
+        print(r1.summary(), flush=True)
+    else:
+        ccfg1 = DistillCollectConfig(
+            target_samples=args.iter1_samples,
+            shard_size=args.shard_size,
+            num_envs=args.num_envs,
+            num_threads=args.num_threads,
+            history_window=hist_win,
+            standard_bid_prob=0.80,
+            close_lo=0.20,
+            close_hi=0.80,
+            extreme_keep_prob=0.15,
+            skip_threshold=0.90,
+            endgame_skip_threshold=0.995,
+            num_worlds=32,
+            rollout_depth=6,
+            seed=args.seed,
+            device=str(device),
+            use_bf16=use_bf16,
+        )
+        print(
+            f"=============================================================\n"
+            f"  EXPERT ITERATION ROUND 1: {args.iter1_samples} samples ({args.run_prefix}_iter1)\n"
+            f"  Teacher: {args.base_ckpt} + AuxSearchV2 SH(12x12->3x32, D=6, EG=32)\n"
+            f"=============================================================",
+            flush=True,
+        )
+        iter1_shards, stats1 = collect_search_distill_dataset(
+            actors=base_bundle.actors,
+            critic=base_bundle.critic,
+            cfg=ccfg1,
+            bidder=bid_bundle.bidder,
+            log_every=10_000,
+            shard_dir=iter1_shards_dir,
+        )
+        print(
+            f"[Iter 1 Collect Done] {len(iter1_shards)} shards in {stats1['elapsed_sec']/60:.1f}m "
+            f"({stats1['samples_per_sec']:.1f} s/s) | Disagree={stats1['disagree_rate']*100:.1f}% "
+            f"EG={stats1['endgame_rate']*100:.1f}% MeanRegret={stats1['mean_regret']:.4f}",
+            flush=True,
+        )
+
+        tcfg1 = DistillTrainConfig(
+            epochs=args.epochs_iter1,
+            lr=args.lr_iter1,
+            lr_end=args.lr_iter1 * 0.1,
+            midgame_temp=0.02,
+            endgame_temp=0.01,
+            use_search_comb_target=True,
+            regret_scale=20.0,
+            regret_max_weight=6.0,
+            anchor_coef=args.anchor_coef,
+            aux_coef=args.aux_coef,
+            val_frac=0.05,
+            seed=args.seed,
+            device=str(device),
+            use_bf16=use_bf16,
+        )
+        print("\n--- Iter 1 Distillation Training ---", flush=True)
+        stu1_bundle = load_checkpoint_bundle(args.base_ckpt, device=device)
+        m1 = train_search_distillation_shards(stu1_bundle.actors, [(p, 1.0) for p in iter1_shards], tcfg1)
+        _save_distilled_ckpt(ckpt1, base_bundle, stu1_bundle.actors, hist_win, m1)
+
+        bot_iter1 = NeuralPolicyBot(stu1_bundle.actors, device=device, greedy=True, use_bf16=use_bf16, name=f"{args.run_prefix}_iter1")
+        print("\n--- Iter 1 Unseen 1000d RANDOM vs fiend_v2_aux ---", flush=True)
+        r1 = ev_rand.evaluate(bot_iter1, bot_base, num_deals=1000, base_seed=955000, anchor_elo_b=1439.7)
+        print(r1.summary(), flush=True)
+        print("--- Iter 1 Unseen 500d STANDARD vs fiend_v2_aux ---", flush=True)
+        s1 = ev_std.evaluate(shared_bid, bot_iter1, shared_bid, bot_base, num_deals=500, base_seed=965000)
+        print(s1.summary(), flush=True)
 
     # Auto-gate for Iter 2 teacher
-    promote_iter1 = (r1.net_win_rate >= args.gate_min_wr)
+    promote_iter1 = (r1.net_win_rate_a >= args.gate_min_wr)
     iter2_teacher_ckpt = str(ckpt1) if promote_iter1 else args.base_ckpt
     iter2_teacher_actors = stu1_bundle.actors if promote_iter1 else base_bundle.actors
     print(
-        f"\n[Auto-Gate] Iter 1 net_wr={r1.net_win_rate*100:.2f}% (threshold={args.gate_min_wr*100:.2f}%) -> "
+        f"\n[Auto-Gate] Iter 1 net_wr={r1.net_win_rate_a*100:.2f}% (threshold={args.gate_min_wr*100:.2f}%) -> "
         f"{'PROMOTED Iter 1 as new Iter 2 teacher!' if promote_iter1 else 'Keeping base teacher to safely scale data to 500K.'}",
         flush=True,
     )
@@ -189,12 +205,12 @@ def main() -> None:
         num_envs=args.num_envs,
         num_threads=args.num_threads,
         history_window=hist_win,
-        standard_bid_prob=0.80,
+        standard_bid_prob=args.iter2_std_bid_prob,
         close_lo=0.20,
         close_hi=0.80,
         extreme_keep_prob=0.15,
         skip_threshold=0.90,
-        endgame_skip_threshold=0.995,
+        endgame_skip_threshold=args.iter2_eg_skip,
         num_worlds=32,
         rollout_depth=6,
         seed=args.seed + 10_000,
