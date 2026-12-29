@@ -43,7 +43,7 @@ cmake --build build
 # 1) 运行 C++ 8 组规则边界用例、200 组穷举交叉校验与 100 万局多线程 Fuzz 压测
 .\build\test_engine.exe 1000000 16
 
-# 2) 运行全套 Python 单元测试（44 项，耗时约 14 秒）
+# 2) 运行全套 Python 单元测试（47 项，耗时约 20 秒）
 pytest -v
 ```
 
@@ -69,12 +69,26 @@ python scripts/train_bid.py `
   --ref-bidder-ckpt checkpoints/bid_joint_v2/best_joint.pt `
   --freeze-play-updates 60 --total-updates 180 --actor-lr 1.5e-5 --critic-lr 5e-5
 
-# 3) BeliefNet v2 在线自博弈监督训练（886d + L=64 PreLN-Transformer，800 万样本约 14 分钟）
+# 3) BeliefNet v2 在线自博弈监督训练（可选；若使用带 --use-aux-belief 的权重，搜索期可零开销复用内置头）
 python scripts/train_belief.py `
   --run-name belief_v2 --play-ckpt checkpoints/fiend_v2/latest.pt `
   --bidder-ckpt checkpoints/bid_joint_v2/best_joint.pt --mode standard `
   --history-window 64 --history-arch transformer --history-layers 2 `
   --backbone-dim 768 --num-res-blocks 4 --total-steps 8000000
+
+# 4) KataGo 风格辅助信念头续训（推理期 0 ms 额外开销，搜索期内置暗牌预测）
+python scripts/train_play.py `
+  --run-name fiend_v2_aux --warmstart checkpoints/fiend_v2/latest.pt `
+  --use-aux-belief --aux-coef 0.25 --aux-ramp-updates 30 --aux-warmup-rollouts 2 `
+  --num-envs 512 --num-threads 14 --history-window 64 --history-arch transformer `
+  --history-layers 2 --backbone-dim 768 --num-res-blocks 4 --total-updates 2000 `
+  --standard-bid-prob 0.8 --bidder-ckpt checkpoints/fiend_v2_joint/latest.pt `
+  --prior-tau-start 0.0 --prior-tau-end 0.0
+
+# 5) 两级软筛选 Search-to-Policy 蒸馏（分片落盘 + 自动门控两轮 Expert Iteration）
+python scripts/run_exit_overnight.py `
+  --run-prefix fiend_v2_exit --base-ckpt checkpoints/fiend_v2_aux/latest.pt `
+  --iter1-samples 250000 --iter2-samples 250000 --shard-size 25000
 
 # 启动 TensorBoard 实时查看曲线
 tensorboard --logdir runs

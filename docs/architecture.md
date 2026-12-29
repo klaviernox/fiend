@@ -95,6 +95,7 @@ flowchart LR
   - **归属分布头** `ownership_logits [B, 15, 3]`：预测每个点数 $r$ 的单张未见牌落入相对下家/对家/上家的条件概率 $q_{r,j}$，以真实对手张数 $y_{j,r}$ 加权的多项负对数似然训练；
   - **边际张数头** `count_logits [B, 3, 15, 9]`：预测三家各点数持有 $0..8$ 张的边际分布（大小王自动屏蔽 $3..8$ 非法档位），直接聚合为单点期望张数与炸弹威胁概率 $P(y_{j,r} \ge 4)$。
 - **在线自博弈监督**：[scripts/train_belief.py](../scripts/train_belief.py) 复用 `VecEnv(include_oracle=True)` 由现役策略自博弈生成无上限样本流，从 `oracle_feats` 末尾 324 维直接提取精确对手手牌标签。
+- **内置辅助信念头复用（`AuxSearchV2`，零额外模型）**：当 `SeatActor` 启用 `use_aux_belief=True` 且未显式传入外部 `BeliefNet` 时，`BeliefSearchEngine` / `BeliefSearchBot` 直接在根节点单次 `forward_with_backbone` 产出的 `backbone_h` 上经轻量 `aux_own_head` 产出 `[B, 15, 3]` 暗牌后验，消除分布偏移并省去独立 `BeliefNet` 推理与显存开销。
 
 ### 5.2 C++20 零拒绝加权确定化、`Batched4SeatActor` 与两阶段连续减半搜索
 - **公开底牌确定性硬约束**：当行动方为农民时，先从公开 `bottom_cards` 与地主已出牌 `played_cards[ll]` 推导出 100% 必定仍在地主手中的下界 $\text{known\_ll}[r] = \min(\max(0, \text{bottom}[r] - \text{played}_{\text{LL}}[r]), \text{unseen}[r])$ 并先行锁入地主模拟手牌，仅对剩余真正未知牌池做采样。
