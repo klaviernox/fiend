@@ -486,7 +486,8 @@ void run_bidding_and_state_tests() {
         ASSERT_TRUE(forced_seen > 0, "Expected to observe forced bid 3 cases");
     }
 
-    // Test all-zero pass-out triggers redeal
+    // Test all-zero pass-out: default web-game rule forces first_bidder as 1-pt landlord;
+    // legacy mode (force_first_bidder_on_passout=false) triggers redeal.
     {
         GameState st;
         // Find a seed where all 4 players have < 2 jokers
@@ -503,18 +504,34 @@ void run_bidding_and_state_tests() {
             }
         }
         ASSERT_TRUE(good_seed > 0, "Failed to find seed with all players <2 jokers");
+
+        // 1) Default web-game rule: all-zero bidding forces first_bidder (0) as 1-pt landlord
+        st.reset(good_seed, BiddingMode::STANDARD, 0);
+        ASSERT_TRUE(st.force_first_bidder_on_passout, "Default pass-out policy must force first_bidder");
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_TRUE(st.step_bid(0), "Bid 0 must succeed");
+        }
+        ASSERT_TRUE(st.redeal_count == 0, "Forced first-bidder rule must NOT redeal");
+        ASSERT_TRUE(st.phase == Phase::PLAYING, "Forced first-bidder must enter PLAYING");
+        ASSERT_TRUE(st.landlord == 0 && st.highest_bid == 1, "First bidder must become 1-pt landlord");
+        ASSERT_TRUE(total_cards(st.hands[0]) == 33, "Forced landlord must receive 8 bottom cards");
+        ASSERT_TRUE(st.check_card_conservation(), "Conservation failed after forced first-bidder");
+
+        // 2) Legacy redeal mode: force_first_bidder_on_passout=false triggers redeal
+        st.force_first_bidder_on_passout = false;
         st.reset(good_seed, BiddingMode::STANDARD, 0);
         ASSERT_TRUE(st.redeal_count == 0, "Initial redeal_count must be 0");
         for (int i = 0; i < 4; ++i) {
             ASSERT_TRUE(st.step_bid(0), "Bid 0 must succeed");
         }
-        ASSERT_TRUE(st.redeal_count == 1, "All-zero bidding must trigger redeal");
+        ASSERT_TRUE(st.redeal_count == 1, "Legacy all-zero bidding must trigger redeal");
         ASSERT_TRUE(st.phase == Phase::BIDDING, "After redeal must still be in BIDDING");
         ASSERT_TRUE(st.bidding_turns == 0 && st.highest_bid == 0, "Bidding state must reset on redeal");
         ASSERT_TRUE(st.check_card_conservation(), "Conservation failed after redeal");
 
         // Regression test: reset_with_rng must reseed internal_rng_ independently and reset redeal_count
         auto setup_passout_with_rng = [](GameState& gs, Rng& ext_rng) {
+            gs.force_first_bidder_on_passout = false;
             for (int tries = 0; tries < 10000; ++tries) {
                 gs.reset_with_rng(ext_rng, BiddingMode::STANDARD, 0);
                 ASSERT_TRUE(gs.redeal_count == 0, "reset_with_rng must reset redeal_count to 0");

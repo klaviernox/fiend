@@ -98,10 +98,8 @@ flowchart LR
 - **内置辅助信念头复用（`AuxSearchV2`，零额外模型）**：当 `SeatActor` 启用 `use_aux_belief=True` 且未显式传入外部 `BeliefNet` 时，`BeliefSearchEngine` / `BeliefSearchBot` 直接在根节点单次 `forward_with_backbone` 产出的 `backbone_h` 上经轻量 `aux_own_head` 产出 `[B, 15, 3]` 暗牌后验，消除分布偏移并省去独立 `BeliefNet` 推理与显存开销。
 
 ### 5.2 C++20 零拒绝加权确定化、`Batched4SeatActor` 与两阶段连续减半搜索
-- **公开底牌确定性硬约束与残差条件后验修正**：当行动方为农民时，先从公开 `bottom_cards` 与地主已出牌 `played_cards[ll]` 推导出 100% 必定仍在地主手中的下界 $k_r = \text{known\_ll}[r] = \min(\max(0, \text{bottom}[r] - \text{played}_{\text{LL}}[r]), U_r)$ 并先行锁入地主模拟手牌；同时将总边际后验折算为剩余未知牌的条件残差后验 $\hat{y}_{r, \text{LL}}^{\text{rem}} = \max(0, U_r q_{r, \text{LL}} - k_r)$ 并归一化后再传入 `sample_belief_worlds`，杜绝底牌双重计入偏差。
-- **单遍 $O(N_{\text{unseen}})$ 零拒绝采样（`sample_belief_worlds`）**：将剩余未知牌逐张分配给仍有空位的对手 $j$，抽样权重采用剩余容量比例修正：
-  $$w_j = \max(10^{-4},\; q_{r,j}) \cdot \frac{c_j}{\text{init\_rem}_j}$$
-  严格保证 **100% 牌张守恒**、**三家精确余牌数**与**均匀先验下的精确超几何退化**，且避免对剩余张数做二次加权。
+- **公开底牌确定性硬约束、双王叫分硬上限与残差条件后验修正**：当行动方为农民时，先从公开 `bottom_cards` 与地主已出牌 `played_cards[ll]` 推导出 100% 必定仍在地主手中的下界 $k_r = \text{known\_ll}[r] = \min(\max(0, \text{bottom}[r] - \text{played}_{\text{LL}}[r]), U_r)$ 并先行锁入地主模拟手牌；同时将总边际后验折算为剩余未知牌的条件残差后验 $\hat{y}_{r, \text{LL}}^{\text{rem}} = \max(0, U_r q_{r, \text{LL}} - k_r)$ 并归一化后再传入 `sample_belief_worlds`，杜绝底牌双重计入偏差。在 `STANDARD` 模式下，依据“双王必叫 3 分”规则对所有表态过 `0/1/2` 分的对手施加严格剩余王数硬上限 `max_wild_cap`（优先分配大小王实现零拒绝满足）。
+- **单遍 $O(N_{\text{unseen}})$ 零拒绝采样与暗炸弹聚类保留（`sample_belief_worlds`）**：在分完大小王后、逐张分配自然牌前，接入 `BeliefNet` 或经贝叶斯去偏（$-\ln 6$）的 `SeatActor.aux_bomb_head` 校准炸弹概率 `bomb_probs [3, 13]`，按超额触发概率预先锁入 4 张暗炸弹团簇，再将剩余未知牌逐张分配给仍有空位的对手 $j$（抽样权重 $w_j = \max(10^{-4},\; q_{r,j}) \cdot \frac{c_j}{\text{init\_rem}_j}$），在严格保证 **100% 牌张守恒**与**精确余牌数**的同时避免逐张独立抽样打碎对手暗炸弹。
 - **4 席位融合批量前瞻（`Batched4SeatActor` + 锁页内存 + 静态线程池）**：
   - [fiend/models/batched_actor.py](../fiend/models/batched_actor.py) 将 4 个 `SeatActor` 权重预转为 BF16 并堆叠为 `[4, ...]` 张量；每 ply 仅做一次锁页 H2D 传输、一次特征解包、纯 CPU 席位分桶（零 `torch.nonzero` 隐式同步）、一次 `[4, ...]` `cuBLAS bmm` + 批量 `SDPA`（4 席位 Pre-LN Transformer 单 ply 仅 **`5.78 ms`**，比 4× `nn.GRU-2L` 快 **5.3×**）以及一次 D2H 同步；
   - 进程级常驻线程池（`SearchThreadPool`，通过 Python `atexit` 钩子在解释器正常关闭时释放，规避 Windows `DllMain` 死锁）并行执行 C++ 世界步进与特征编码。

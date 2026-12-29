@@ -69,7 +69,7 @@ def test_vec_env_standard_bidding_and_mixed_mode():
         obs = env.step(actions)
     assert saw_bid and saw_play
 
-    # Regression test: pass-out redeal flag fires even when redealt hand auto-advances straight to PLAYING
+    # Regression test: legacy pass-out redeal flag fires even when redealt hand auto-advances straight to PLAYING
     env2 = VecEnv(
         num_envs=64,
         num_threads=4,
@@ -79,6 +79,7 @@ def test_vec_env_standard_bidding_and_mixed_mode():
         auto_advance_forced=True,
         auto_reset=True,
         include_oracle=False,
+        force_first_bidder_on_passout=False,
     )
     obs2 = env2.reset()
     saw_redeal_to_bidding = False

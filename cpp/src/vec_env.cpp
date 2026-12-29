@@ -15,7 +15,8 @@ VecEnv::VecEnv(
     int max_voluntary_wild,
     bool auto_advance_forced,
     bool auto_reset,
-    bool include_oracle)
+    bool include_oracle,
+    bool force_first_bidder_on_passout)
     : num_envs_(num_envs),
       num_threads_(num_threads),
       mode_(mode),
@@ -24,7 +25,8 @@ VecEnv::VecEnv(
       max_voluntary_wild_(std::clamp(max_voluntary_wild, 0, 4)),
       auto_advance_forced_(auto_advance_forced),
       auto_reset_(auto_reset),
-      include_oracle_(include_oracle) {
+      include_oracle_(include_oracle),
+      force_first_bidder_on_passout_(force_first_bidder_on_passout) {
     if (num_envs_ <= 0) {
         throw std::invalid_argument("VecEnv: num_envs must be positive");
     }
@@ -43,6 +45,7 @@ VecEnv::VecEnv(
     Rng master_rng(seed);
     for (int i = 0; i < num_envs_; ++i) {
         slots_[i].rng.reseed(master_rng.next_u64());
+        slots_[i].state.force_first_bidder_on_passout = force_first_bidder_on_passout_;
         slots_[i].actions.reserve(512);
         slots_[i].local_group_ids.reserve(512);
         slots_[i].local_group_counts.reserve(512);

@@ -12,15 +12,20 @@
 namespace fiend {
 
 // Sample `num_worlds` exact-count opponent hand completions (for rel opponents 1, 2, 3)
-// weighted by BeliefNet ownership_probs [15][3] (row-major 45 floats).
-// Guarantees 100% card conservation (sum_j h[j][r] == unseen[r]) and exact hand sizes
-// (total_cards(h[j]) == opp_counts[j]) in a single O(N_unseen) pass with zero rejections.
+// weighted by BeliefNet/AuxHead ownership_probs [15][3] (row-major 45 floats), optional
+// per-opponent joker upper bounds `max_wild_cap` (enforcing "w>=2 must bid 3"), and optional
+// calibrated `bomb_probs_3x13` (row-major [3][13], P(y[j,r] >= 4)) for bomb-cluster preservation.
+// Guarantees 100% card conservation and exact hand sizes in a single zero-rejection pass.
 std::vector<std::array<CardCount, 3>> sample_belief_worlds(
     const CardCount& unseen,
     const std::array<uint8_t, 3>& opp_counts,
     const float* ownership_probs_15x3,
     int num_worlds,
-    uint64_t seed);
+    uint64_t seed,
+    const std::array<uint8_t, 3>* max_wild_cap = nullptr,
+    const float* bomb_probs_3x13 = nullptr,
+    const CardCount* locked_ll_cards = nullptr,
+    int ll_opp_slot = -1);
 
 struct RolloutObsBatch {
     int num_worlds = 0;
@@ -53,7 +58,8 @@ public:
         uint64_t seed = 42,
         int history_window = 24,
         int max_voluntary_wild = 4,
-        int num_threads = 0);
+        int num_threads = 0,
+        const float* bomb_probs_3x13 = nullptr);
 
     // Return current observation batch for all M = K * W worlds.
     RolloutObsBatch observe(bool include_actions = true, bool include_oracle = true);

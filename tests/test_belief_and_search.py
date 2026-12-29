@@ -5,6 +5,7 @@ import torch
 from fiend import (
     BiddingMode,
     GameState,
+    Phase,
     RolloutBatch,
     VecEnv,
     sample_belief_worlds,
@@ -361,3 +362,99 @@ def test_rollout_batch_bottom_card_no_double_counting():
     rate_two_bj = ll_two_bj / float(W)
     # Without fix this was ~0.667; with residual conditional fix it must be ~0.333 (+/- 0.04)
     assert 0.28 <= rate_two_bj <= 0.39, f"Expected ~0.333 double-BJ rate, got {rate_two_bj:.4f}"
+
+
+def test_rollout_batch_standard_bid_wild_cap_hard_constraint():
+    """In STANDARD mode, any opponent who spoke and bid 0/1/2 strictly has <= 1 initial wild."""
+    st = GameState()
+    # Find a deal where all 4 players have <2 jokers so all 4 speak and bid 0 -> P0 forced 1-pt landlord
+    found = False
+    for seed in range(1, 500):
+        st.reset(seed, BiddingMode.STANDARD, 0)
+        if all((int(st.hands[q][13]) + int(st.hands[q][14])) < 2 for q in range(4)):
+            for _ in range(4):
+                assert st.step_bid(0)
+            # Default web-game rule: P0 is forced 1-pt landlord, all 4 players have bids[q]==0
+            assert st.phase == Phase.PLAYING and st.landlord == 0 and st.highest_bid == 1
+            # Make sure acting player P0 plays 1 non-joker card so it's P1's turn, or test from P0's turn
+            # From P0's turn: opponents P1, P2, P3 all bid 0 -> each strictly has <= 1 wild!
+            unseen_w = sum(int(st.hands[q][13]) + int(st.hands[q][14]) for q in (1, 2, 3))
+            if unseen_w >= 2:
+                found = True
+                break
+    assert found
+
+    # Adversarially push 99.9% of both SJ and BJ onto opponent slot 0 (P1)
+    adv_probs = np.full((15, 3), 1.0 / 3.0, dtype=np.float32)
+    adv_probs[13] = [0.998, 0.001, 0.001]
+    adv_probs[14] = [0.998, 0.001, 0.001]
+
+    acts = st.legal_actions()
+    act0 = next(a for a in acts if (not a.logic.is_pass()) and a.phys[13] == 0 and a.phys[14] == 0 and a.total <= 2)
+    batch = RolloutBatch(
+        root_state=st,
+        candidate_actions=[act0],
+        ownership_probs=adv_probs,
+        num_worlds_per_action=256,
+        seed=999,
+        history_window=16,
+        max_voluntary_wild=4,
+        num_threads=4,
+    )
+    for w in range(256):
+        wst = batch.state(w)
+        assert wst.check_card_conservation()
+        for opp in (1, 2, 3):
+            w_cnt = int(wst.hands[opp][13]) + int(wst.hands[opp][14])
+            assert w_cnt <= 1, f"World {w} violated bid<=2 wild cap for seat {opp}: {w_cnt} wilds"
+
+
+def test_sample_belief_worlds_bomb_clustering_preserves_hidden_bombs():
+    """Calibrated bomb_probs must preserve hidden 4+ bombs instead of splitting into 2-2-2."""
+    unseen = [0] * 15
+    unseen[5] = 6   # 6 unseen '8's
+    unseen[0] = 8
+    unseen[1] = 8
+    unseen[2] = 8   # total 30 unseen = 10 + 10 + 10
+    opp_counts = [10, 10, 10]
+    own_probs = np.full((15, 3), 1.0 / 3.0, dtype=np.float32)
+    bomb_probs = np.zeros((3, 13), dtype=np.float32)
+    bomb_probs[0, 5] = 0.70  # strong hidden bomb threat on opponent 0 for rank 5
+
+    worlds = sample_belief_worlds(
+        unseen, opp_counts, ownership_probs=own_probs, num_worlds=2000, seed=777, bomb_probs=bomb_probs
+    )
+    assert worlds.shape == (2000, 3, 15)
+    # Exact card conservation & hand size check across all 2,000 worlds
+    assert np.all(worlds.sum(axis=1) == np.asarray(unseen))
+    assert np.all(worlds.sum(axis=2) == np.asarray(opp_counts))
+
+    # Empirical bomb rate for opp 0 on rank 5 should match ~0.70 (vs ~0.10 independent baseline)
+    emp_bomb_rate = float(np.mean(worlds[:, 0, 5] >= 4))
+    assert 0.62 <= emp_bomb_rate <= 0.78, f"Expected ~0.70 clustered bomb rate, got {emp_bomb_rate:.4f}"
+
+
+def test_web_game_passout_rule_default_and_legacy_switch():
+    """Default rule forces first_bidder as 1-pt landlord on all-zero pass-out; False enables legacy redeal."""
+    st = GameState()
+    assert st.force_first_bidder_on_passout is True
+    good_seed = None
+    for seed in range(1, 500):
+        st.reset(seed, BiddingMode.STANDARD, 2)
+        if all((int(st.hands[q][13]) + int(st.hands[q][14])) < 2 for q in range(4)):
+            good_seed = seed
+            break
+    assert good_seed is not None
+
+    # Default web-game rule: first_bidder (2) becomes 1-pt landlord
+    st.reset(good_seed, BiddingMode.STANDARD, 2)
+    for _ in range(4):
+        assert st.step_bid(0)
+    assert st.phase == Phase.PLAYING and st.landlord == 2 and st.highest_bid == 1 and st.redeal_count == 0
+
+    # Legacy switch: redeals instead
+    st.force_first_bidder_on_passout = False
+    st.reset(good_seed, BiddingMode.STANDARD, 2)
+    for _ in range(4):
+        assert st.step_bid(0)
+    assert st.phase == Phase.BIDDING and st.redeal_count == 1

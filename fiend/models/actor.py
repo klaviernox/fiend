@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -288,12 +289,23 @@ class SeatActor(nn.Module):
         return F.softmax(own_logits, dim=-1)
 
     @torch.no_grad()
-    def predict_aux_belief_full(self, backbone_h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Predict (ownership_probs [B, 15, 3], bomb_probs [B, 3, 13]) from precomputed backbone_h."""
+    def predict_aux_belief_full(
+        self,
+        backbone_h: torch.Tensor,
+        bomb_pos_weight: float = 6.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Predict (ownership_probs [B, 15, 3], calibrated bomb_probs [B, 3, 13]) from precomputed backbone_h.
+
+        Applies exact Bayes log-odds de-biasing (-ln(pos_weight)) because aux_bomb_head is trained
+        with BCEWithLogitsLoss(pos_weight=bomb_pos_weight).
+        """
         assert self.use_aux_belief, "predict_aux_belief_full requires use_aux_belief=True"
         h = self.aux_norm(backbone_h)
         own_probs = F.softmax(self.aux_own_head(h).view(-1, 15, 3).to(torch.float32), dim=-1)
-        bomb_probs = torch.sigmoid(self.aux_bomb_head(h).view(-1, 3, 13).to(torch.float32))
+        bomb_logits = self.aux_bomb_head(h).view(-1, 3, 13).to(torch.float32)
+        if bomb_pos_weight > 1.0:
+            bomb_logits = bomb_logits - math.log(float(bomb_pos_weight))
+        bomb_probs = torch.sigmoid(bomb_logits)
         return own_probs, bomb_probs
 
     def forward_with_backbone(

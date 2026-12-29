@@ -46,6 +46,7 @@ class BeliefSearchConfig:
     endgame_max_nodes: int = 120000     # Per-world node budget for C++ endgame solver
     endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver
     use_actor_aux_belief: bool = True   # Reuse SeatActor's built-in aux_own_head when no external BeliefNet is passed
+    use_bomb_clustering: bool = True    # Pass calibrated bomb_probs [3, 13] into C++ RolloutBatch to preserve hidden bombs
     history_window: int = 64
     num_threads: int = 12
     use_bf16: bool = True
@@ -159,6 +160,7 @@ class BeliefSearchEngine:
         max_voluntary_wild: int = 4,
         num_worlds_override: Optional[int] = None,
         rollout_depth_override: Optional[int] = None,
+        bomb_probs: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, bool, float]:
         """Run C++ RolloutBatch + GPU lookahead / EndgameSolver -> win_probs [K]."""
         cfg = self.cfg
@@ -177,6 +179,7 @@ class BeliefSearchEngine:
             history_window=cfg.history_window,
             max_voluntary_wild=max_voluntary_wild,
             num_threads=cfg.num_threads,
+            bomb_probs=(bomb_probs if cfg.use_bomb_clustering else None),
         )
 
         total_cards_rem = sum(sum(root_state.hands[q]) for q in range(4))
@@ -297,6 +300,7 @@ class BeliefSearchEngine:
         ownership_probs: Optional[np.ndarray],
         acting_is_ll: bool,
         max_voluntary_wild: int = 4,
+        bomb_probs: Optional[np.ndarray] = None,
     ) -> Tuple[int, List[Tuple[int, float, float, float]], bool, float]:
         """Select root candidates and run either uniform or Two-Stage Successive Halving search."""
         cfg = self.cfg
@@ -324,6 +328,7 @@ class BeliefSearchEngine:
                 max_voluntary_wild=max_voluntary_wild,
                 num_worlds_override=cfg.sh_stage1_worlds,
                 rollout_depth_override=min(cfg.sh_stage1_depth, cfg.rollout_depth),
+                bomb_probs=bomb_probs,
             )
             s1_scored = [
                 (
@@ -351,6 +356,7 @@ class BeliefSearchEngine:
                 max_voluntary_wild=max_voluntary_wild,
                 num_worlds_override=cfg.num_worlds,
                 rollout_depth_override=cfg.rollout_depth,
+                bomb_probs=bomb_probs,
             )
             finalist_map = {idx: float(s2_evs[k]) for k, idx in enumerate(finalists)}
             scored = []
@@ -373,6 +379,7 @@ class BeliefSearchEngine:
             ownership_probs,
             acting_is_ll,
             max_voluntary_wild=max_voluntary_wild,
+            bomb_probs=bomb_probs,
         )
         scored_single = [
             (
@@ -466,27 +473,22 @@ class BeliefSearchEngine:
                     candidates=[(top1_idx, top1_prob, top1_prob, top1_prob)],
                 )
 
-            # Query external BeliefNet posterior or reuse SeatActor's built-in aux_own_head (0 extra backbone cost!)
+            # Query external BeliefNet posterior or reuse SeatActor's built-in aux heads (0 extra backbone cost!)
             own_probs_np: Optional[np.ndarray] = None
+            bomb_probs_np: Optional[np.ndarray] = None
             if self.belief_net is not None:
-                own_probs_np = (
-                    self.belief_net.predict_ownership_probs(sf_t, hr_t, hl_t)
-                    .squeeze(0)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float32, copy=False)
-                )
+                pred = self.belief_net.predict_full(sf_t, hr_t, hl_t)
+                own_probs_np = pred["ownership_probs"].squeeze(0).cpu().numpy().astype(np.float32, copy=False)
+                if self.cfg.use_bomb_clustering:
+                    bomb_probs_np = pred["bomb_probs"].squeeze(0).cpu().numpy().astype(np.float32, copy=False)
             elif use_aux and backbone_h is not None:
-                own_probs_np = (
-                    actor.predict_aux_ownership_probs(backbone_h)
-                    .squeeze(0)
-                    .cpu()
-                    .numpy()
-                    .astype(np.float32, copy=False)
-                )
+                own_t, bomb_t = actor.predict_aux_belief_full(backbone_h)
+                own_probs_np = own_t.squeeze(0).cpu().numpy().astype(np.float32, copy=False)
+                if self.cfg.use_bomb_clustering:
+                    bomb_probs_np = bomb_t.squeeze(0).cpu().numpy().astype(np.float32, copy=False)
 
         best_idx, scored, used_eg, solved_frac = self._select_and_evaluate_candidates(
-            root_state, legal_actions, probs, own_probs_np, acting_is_ll, max_voluntary_wild=4
+            root_state, legal_actions, probs, own_probs_np, acting_is_ll, max_voluntary_wild=4, bomb_probs=bomb_probs_np
         )
 
         ms = (time.perf_counter() - t0) * 1000.0
@@ -612,26 +614,24 @@ class BeliefSearchBot(BaseBot):
                 if not need_search_local:
                     continue
 
+                own_probs_batch: Optional[np.ndarray] = None
+                bomb_probs_batch: Optional[np.ndarray] = None
                 if self.engine.belief_net is not None:
                     sub_idx = torch.tensor([item[0] for item in need_search_local], dtype=torch.long, device=self.device)
-                    own_probs_batch = (
-                        self.engine.belief_net.predict_ownership_probs(
-                            sb["state_feats"][sub_idx],
-                            sb["history_raw"][sub_idx],
-                            sb["history_lens"][sub_idx],
-                        )
-                        .cpu()
-                        .numpy()
-                        .astype(np.float32, copy=False)
+                    pred = self.engine.belief_net.predict_full(
+                        sb["state_feats"][sub_idx],
+                        sb["history_raw"][sub_idx],
+                        sb["history_lens"][sub_idx],
                     )
+                    own_probs_batch = pred["ownership_probs"].cpu().numpy().astype(np.float32, copy=False)
+                    if self.engine.cfg.use_bomb_clustering:
+                        bomb_probs_batch = pred["bomb_probs"].cpu().numpy().astype(np.float32, copy=False)
                 elif use_aux and backbone_h is not None:
                     sub_idx = torch.tensor([item[0] for item in need_search_local], dtype=torch.long, device=self.device)
-                    own_probs_batch = (
-                        actor.predict_aux_ownership_probs(backbone_h[sub_idx])
-                        .cpu()
-                        .numpy()
-                        .astype(np.float32, copy=False)
-                    )
+                    own_t, bomb_t = actor.predict_aux_belief_full(backbone_h[sub_idx])
+                    own_probs_batch = own_t.cpu().numpy().astype(np.float32, copy=False)
+                    if self.engine.cfg.use_bomb_clustering:
+                        bomb_probs_batch = bomb_t.cpu().numpy().astype(np.float32, copy=False)
 
                 max_vw = int(getattr(vec_env, "max_voluntary_wild", 4))
                 for b_pos, (j, env_i, p_slice) in enumerate(need_search_local):
@@ -639,9 +639,10 @@ class BeliefSearchBot(BaseBot):
                     st_ref = vec_env.state(env_i)
                     all_acts = st_ref.legal_actions(max_vw)
                     own_p = own_probs_batch[b_pos] if own_probs_batch is not None else None
+                    bomb_p = bomb_probs_batch[b_pos] if bomb_probs_batch is not None else None
                     acting_is_ll = (seat == 0)
                     best_idx, _, used_eg, _ = self.engine._select_and_evaluate_candidates(
-                        st_ref, all_acts, p_slice, own_p, acting_is_ll, max_voluntary_wild=max_vw
+                        st_ref, all_acts, p_slice, own_p, acting_is_ll, max_voluntary_wild=max_vw, bomb_probs=bomb_p
                     )
                     out[local_positions[j]] = best_idx
                     self.engine.searched_decisions += 1

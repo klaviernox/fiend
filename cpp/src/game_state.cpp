@@ -243,8 +243,11 @@ bool GameState::step_bid(int bid) {
     if (bidding_turns == NUM_PLAYERS) {
         if (highest_bid > 0) {
             finalize_landlord(highest_bidder, highest_bid);
+        } else if (force_first_bidder_on_passout) {
+            // Web-game rule: all-zero pass-out forces first_bidder as 1-pt landlord
+            finalize_landlord(first_bidder, 1);
         } else {
-            // Pass-out (流局): redeal automatically preserving first_bidder
+            // Legacy pass-out (流局): redeal automatically preserving first_bidder
             ++redeal_count;
             deal_cards(internal_rng_, first_bidder);
         }

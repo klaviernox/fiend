@@ -482,6 +482,33 @@ private:
     }
 };
 
+// Exact binomial tail P(Binomial(n, p) >= k) for small n <= 8 (zero allocations)
+inline float binomial_tail_small(int n, int k, float p) noexcept {
+    if (k <= 0) return 1.0f;
+    if (k > n) return 0.0f;
+    p = std::clamp(p, 0.0f, 1.0f);
+    const float q = 1.0f - p;
+    static constexpr int C[9][9] = {
+        {1,0,0,0,0,0,0,0,0},
+        {1,1,0,0,0,0,0,0,0},
+        {1,2,1,0,0,0,0,0,0},
+        {1,3,3,1,0,0,0,0,0},
+        {1,4,6,4,1,0,0,0,0},
+        {1,5,10,10,5,1,0,0,0},
+        {1,6,15,20,15,6,1,0,0},
+        {1,7,21,35,35,21,7,1,0},
+        {1,8,28,56,70,56,28,8,1},
+    };
+    float sum = 0.0f;
+    for (int c = k; c <= n; ++c) {
+        float term = static_cast<float>(C[n][c]);
+        for (int i = 0; i < c; ++i) term *= p;
+        for (int i = 0; i < n - c; ++i) term *= q;
+        sum += term;
+    }
+    return std::clamp(sum, 0.0f, 1.0f);
+}
+
 }  // namespace
 
 std::vector<std::array<CardCount, 3>> sample_belief_worlds(
@@ -489,16 +516,22 @@ std::vector<std::array<CardCount, 3>> sample_belief_worlds(
     const std::array<uint8_t, 3>& opp_counts,
     const float* ownership_probs_15x3,
     int num_worlds,
-    uint64_t seed) {
+    uint64_t seed,
+    const std::array<uint8_t, 3>* max_wild_cap,
+    const float* bomb_probs_3x13,
+    const CardCount* locked_ll_cards,
+    int ll_opp_slot) {
     if (num_worlds <= 0) return {};
 
     int total_unseen = 0;
-    std::vector<uint8_t> cards;
-    cards.reserve(DECK_SIZE);
+    std::vector<uint8_t> joker_cards;
+    joker_cards.reserve(4);
     for (int r = 0; r < NUM_RANKS; ++r) {
         total_unseen += unseen[r];
-        for (int c = 0; c < unseen[r]; ++c) {
-            cards.push_back(static_cast<uint8_t>(r));
+        if (r >= NUM_NATURAL_RANKS) {
+            for (int c = 0; c < unseen[r]; ++c) {
+                joker_cards.push_back(static_cast<uint8_t>(r));
+            }
         }
     }
     const int sum_opp = static_cast<int>(opp_counts[0]) + opp_counts[1] + opp_counts[2];
@@ -526,6 +559,33 @@ std::vector<std::array<CardCount, 3>> sample_belief_worlds(
         }
     }
 
+    // Validate wild cap feasibility so synthetic puzzles never deadlock
+    std::array<int, 3> base_wcap = {4, 4, 4};
+    if (max_wild_cap != nullptr) {
+        int cap_sum = 0;
+        for (int j = 0; j < 3; ++j) {
+            int c = std::min<int>(opp_counts[j], (*max_wild_cap)[j]);
+            base_wcap[j] = c;
+            cap_sum += c;
+        }
+        if (cap_sum < static_cast<int>(joker_cards.size())) {
+            base_wcap = {4, 4, 4};
+        }
+    }
+
+    // Precompute candidate natural ranks that can physically form a 4+ bomb
+    std::vector<uint8_t> bomb_cand_ranks;
+    if (bomb_probs_3x13 != nullptr) {
+        bomb_cand_ranks.reserve(NUM_NATURAL_RANKS);
+        for (int r = 0; r < NUM_NATURAL_RANKS; ++r) {
+            if (unseen[r] == 0) continue;
+            int ll_lck = (ll_opp_slot >= 0 && locked_ll_cards != nullptr) ? static_cast<int>((*locked_ll_cards)[r]) : 0;
+            if (static_cast<int>(unseen[r]) + ll_lck >= 4) {
+                bomb_cand_ranks.push_back(static_cast<uint8_t>(r));
+            }
+        }
+    }
+
     float inv_init[3];
     for (int j = 0; j < 3; ++j) {
         inv_init[j] = (opp_counts[j] > 0) ? (1.0f / static_cast<float>(opp_counts[j])) : 0.0f;
@@ -533,34 +593,147 @@ std::vector<std::array<CardCount, 3>> sample_belief_worlds(
 
     std::vector<std::array<CardCount, 3>> out(static_cast<size_t>(num_worlds));
     Rng rng(seed);
-    std::vector<uint8_t> perm = cards;
+    std::vector<uint8_t> j_perm = joker_cards;
+    std::vector<uint8_t> b_perm = bomb_cand_ranks;
+    std::vector<uint8_t> nat_perm;
+    nat_perm.reserve(DECK_SIZE);
+
+    auto rand_unit = [&]() -> float {
+        return static_cast<float>(rng.next_u64() >> 40) * (1.0f / 16777216.0f);
+    };
 
     for (int w = 0; w < num_worlds; ++w) {
-        // Fisher-Yates shuffle card assignment order so no rank has priority bias
-        for (int i = total_unseen - 1; i > 0; --i) {
-            int j = static_cast<int>(rng.next_bound(static_cast<uint32_t>(i + 1)));
-            std::swap(perm[i], perm[j]);
-        }
-
         std::array<CardCount, 3>& world = out[w];
         for (int j = 0; j < 3; ++j) world[j].fill(0);
         int rem[3] = {opp_counts[0], opp_counts[1], opp_counts[2]};
+        int wcap[3] = {base_wcap[0], base_wcap[1], base_wcap[2]};
+        CardCount left_unseen = unseen;
 
-        for (int idx = 0; idx < total_unseen; ++idx) {
-            const uint8_t r = perm[idx];
+        // Phase 1: Assign jokers (<=4 cards) first so hard max_wild_cap is strictly respected with zero rejections
+        const int nj = static_cast<int>(j_perm.size());
+        for (int i = nj - 1; i > 0; --i) {
+            int k = static_cast<int>(rng.next_bound(static_cast<uint32_t>(i + 1)));
+            std::swap(j_perm[i], j_perm[k]);
+        }
+        for (int idx = 0; idx < nj; ++idx) {
+            const uint8_t r = j_perm[idx];
             float wt[3];
             float wsum = 0.0f;
             for (int j = 0; j < 3; ++j) {
-                if (rem[j] > 0) {
+                if (rem[j] > 0 && wcap[j] > 0) {
                     wt[j] = probs[r][j] * static_cast<float>(rem[j]) * inv_init[j];
                     wsum += wt[j];
                 } else {
                     wt[j] = 0.0f;
                 }
             }
+            if (wsum <= 0.0f) {
+                // Defensive fallback if cap somehow exhausted
+                for (int j = 0; j < 3; ++j) {
+                    wt[j] = (rem[j] > 0) ? (probs[r][j] * static_cast<float>(rem[j]) * inv_init[j]) : 0.0f;
+                    wsum += wt[j];
+                }
+            }
+            float u = rand_unit() * wsum;
+            int chosen = 0;
+            float acc = 0.0f;
+            for (int j = 0; j < 3; ++j) {
+                if (wt[j] <= 0.0f) continue;
+                chosen = j;
+                acc += wt[j];
+                if (u <= acc) break;
+            }
+            ++world[chosen][r];
+            --rem[chosen];
+            if (wcap[chosen] > 0) --wcap[chosen];
+            --left_unseen[r];
+        }
 
-            // Sample bin j proportional to wt[j]
-            float u = static_cast<float>(rng.next_u64() >> 40) * (1.0f / 16777216.0f) * wsum;
+        // Phase 2: Optional calibrated bomb-cluster locking for natural ranks with excess bomb threat
+        if (bomb_probs_3x13 != nullptr && !b_perm.empty()) {
+            const int nb = static_cast<int>(b_perm.size());
+            for (int i = nb - 1; i > 0; --i) {
+                int k = static_cast<int>(rng.next_bound(static_cast<uint32_t>(i + 1)));
+                std::swap(b_perm[i], b_perm[k]);
+            }
+            for (int bi = 0; bi < nb; ++bi) {
+                const uint8_t r = b_perm[bi];
+                const int u_r = static_cast<int>(left_unseen[r]);
+                if (u_r <= 0) continue;
+
+                float psum = probs[r][0] + probs[r][1] + probs[r][2];
+                float p_trig[3] = {0.0f, 0.0f, 0.0f};
+                int need_arr[3] = {4, 4, 4};
+                float trig_sum = 0.0f;
+                for (int j = 0; j < 3; ++j) {
+                    int locked_j = (j == ll_opp_slot && locked_ll_cards != nullptr)
+                        ? static_cast<int>((*locked_ll_cards)[r]) : 0;
+                    int need_j = std::max(0, 4 - locked_j);
+                    need_arr[j] = need_j;
+                    if (need_j <= 0 || need_j > u_r || need_j > rem[j]) continue;
+                    float q_j = (psum > 1e-6f) ? (probs[r][j] / psum) : (1.0f / 3.0f);
+                    float p_indep = binomial_tail_small(u_r, need_j, q_j);
+                    float p_cal = std::clamp(bomb_probs_3x13[j * NUM_NATURAL_RANKS + r], 0.0f, 0.99f);
+                    if (p_cal > p_indep + 1e-4f) {
+                        p_trig[j] = (p_cal - p_indep) / std::max(1e-4f, 1.0f - p_indep);
+                        trig_sum += p_trig[j];
+                    }
+                }
+                if (trig_sum > 0.95f) {
+                    const float sc = 0.95f / trig_sum;
+                    for (int j = 0; j < 3; ++j) p_trig[j] *= sc;
+                    trig_sum = 0.95f;
+                }
+                if (trig_sum > 0.0f) {
+                    float u = rand_unit();
+                    if (u < trig_sum) {
+                        int chosen = -1;
+                        float acc = 0.0f;
+                        for (int j = 0; j < 3; ++j) {
+                            if (p_trig[j] <= 0.0f) continue;
+                            chosen = j;
+                            acc += p_trig[j];
+                            if (u <= acc) break;
+                        }
+                        if (chosen >= 0 && need_arr[chosen] <= rem[chosen] && need_arr[chosen] <= left_unseen[r]) {
+                            world[chosen][r] = static_cast<uint8_t>(world[chosen][r] + need_arr[chosen]);
+                            rem[chosen] -= need_arr[chosen];
+                            left_unseen[r] = static_cast<uint8_t>(left_unseen[r] - need_arr[chosen]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Assign all remaining natural cards via shuffled single-pass zero-rejection sampling
+        nat_perm.clear();
+        for (int r = 0; r < NUM_NATURAL_RANKS; ++r) {
+            for (int c = 0; c < left_unseen[r]; ++c) {
+                nat_perm.push_back(static_cast<uint8_t>(r));
+            }
+        }
+        const int nn = static_cast<int>(nat_perm.size());
+        for (int i = nn - 1; i > 0; --i) {
+            int k = static_cast<int>(rng.next_bound(static_cast<uint32_t>(i + 1)));
+            std::swap(nat_perm[i], nat_perm[k]);
+        }
+        float inv_post[3];
+        for (int j = 0; j < 3; ++j) {
+            inv_post[j] = (rem[j] > 0) ? (1.0f / static_cast<float>(rem[j])) : 0.0f;
+        }
+        for (int idx = 0; idx < nn; ++idx) {
+            const uint8_t r = nat_perm[idx];
+            float wt[3];
+            float wsum = 0.0f;
+            for (int j = 0; j < 3; ++j) {
+                if (rem[j] > 0) {
+                    wt[j] = probs[r][j] * static_cast<float>(rem[j]) * inv_post[j];
+                    wsum += wt[j];
+                } else {
+                    wt[j] = 0.0f;
+                }
+            }
+            float u = rand_unit() * wsum;
             int chosen = 0;
             float acc = 0.0f;
             for (int j = 0; j < 3; ++j) {
@@ -585,7 +758,8 @@ RolloutBatch::RolloutBatch(
     uint64_t seed,
     int history_window,
     int max_voluntary_wild,
-    int num_threads)
+    int num_threads,
+    const float* bomb_probs_3x13)
     : num_candidates_(static_cast<int>(candidate_actions.size())),
       num_worlds_per_action_(num_worlds_per_action),
       history_window_(history_window),
@@ -701,8 +875,44 @@ RolloutBatch::RolloutBatch(
         effective_probs = adjusted_probs.data();
     }
 
+    // Enforce "w(h_init) >= 2 must bid 3" hard joker upper bound in STANDARD bidding mode:
+    // Any opponent q who spoke and bid 0/1/2 strictly started with <= 1 wild in their initial 25 cards.
+    std::array<uint8_t, 3> wild_cap = {4, 4, 4};
+    bool has_wild_cap = false;
+    if (root_state.bidding_mode == BiddingMode::STANDARD) {
+        for (int rel = 1; rel <= 3; ++rel) {
+            const int q = (p + rel) % NUM_PLAYERS;
+            const int j = rel - 1;
+            const int8_t b = root_state.bids[q];
+            if (b >= 0 && b <= 2) {
+                const int played_w = static_cast<int>(root_state.played_cards[q][RANK_SJ]) +
+                                     static_cast<int>(root_state.played_cards[q][RANK_BJ]);
+                if (q == ll) {
+                    const int bot_w = static_cast<int>(root_state.bottom_cards[RANK_SJ]) +
+                                      static_cast<int>(root_state.bottom_cards[RANK_BJ]);
+                    const int locked_w = (j == ll_opp_slot)
+                        ? (static_cast<int>(known_ll[RANK_SJ]) + static_cast<int>(known_ll[RANK_BJ]))
+                        : 0;
+                    const int tot_cap = std::max(0, 1 + bot_w - played_w);
+                    wild_cap[j] = static_cast<uint8_t>(std::max(0, tot_cap - locked_w));
+                } else {
+                    wild_cap[j] = static_cast<uint8_t>(std::max(0, 1 - played_w));
+                }
+                has_wild_cap = true;
+            }
+        }
+    }
+
     auto worlds = sample_belief_worlds(
-        sample_unseen, sample_opp_counts, effective_probs, num_worlds_per_action_, seed);
+        sample_unseen,
+        sample_opp_counts,
+        effective_probs,
+        num_worlds_per_action_,
+        seed,
+        has_wild_cap ? &wild_cap : nullptr,
+        bomb_probs_3x13,
+        (ll_opp_slot >= 0) ? &known_ll : nullptr,
+        ll_opp_slot);
     if (ll_opp_slot >= 0) {
         for (auto& w_hands : worlds) {
             for (int r = 0; r < NUM_RANKS; ++r) {

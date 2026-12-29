@@ -46,6 +46,7 @@ def prewarm_bidding_net(
     seed: int = 2026,
     device: str | torch.device = "cuda",
     use_bf16: bool = True,
+    force_first_bidder_on_passout: bool = True,
 ) -> Dict[str, float]:
     """Pre-warm BiddingNet using Phase-1 BCE OracleCritic Monte-Carlo expected return differences."""
     t0 = time.perf_counter()
@@ -150,10 +151,13 @@ def prewarm_bidding_net(
             bf, mask, hbid, is_last_bidder = chunk_meta[j]
             p_ll = float(p_ll_means[j])
             p_peas = float(p_peasant_means[j])
-            if is_last_bidder and hbid == 0:
-                # 4th bidder passing when all 3 previous players passed triggers pass-out (流局): exact 0.0 return
+            if is_last_bidder and hbid == 0 and (not force_first_bidder_on_passout):
+                # Legacy redeal mode: 4th bidder passing triggers pass-out (流局) -> exact 0.0 return
                 ev_pass = 0.0
             else:
+                # Web-game rule (force_first_bidder_on_passout=True) or hbid > 0:
+                # passing makes us a peasant in a max(1, hbid)-pt game (for last bidder when hbid==0,
+                # first_bidder is forced as 1-pt landlord).
                 m_pass = max(1, hbid)
                 ev_pass = (2.0 * p_peas - 1.0) * m_pass
 

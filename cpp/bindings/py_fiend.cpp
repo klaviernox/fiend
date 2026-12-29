@@ -253,6 +253,7 @@ NB_MODULE(_fiend_cpp, m) {
         .def_ro("winner_team", &fiend::GameState::winner_team)
         .def_ro("winner_player", &fiend::GameState::winner_player)
         .def_ro("redeal_count", &fiend::GameState::redeal_count)
+        .def_rw("force_first_bidder_on_passout", &fiend::GameState::force_first_bidder_on_passout)
         .def("reset", &fiend::GameState::reset,
              nb::arg("seed"),
              nb::arg("mode") = fiend::BiddingMode::RANDOM,
@@ -278,7 +279,7 @@ NB_MODULE(_fiend_cpp, m) {
         .def("check_card_conservation", &fiend::GameState::check_card_conservation);
 
     nb::class_<fiend::VecEnv>(m, "VecEnv")
-        .def(nb::init<int, int, uint64_t, fiend::BiddingMode, int, int, bool, bool, bool>(),
+        .def(nb::init<int, int, uint64_t, fiend::BiddingMode, int, int, bool, bool, bool, bool>(),
              nb::arg("num_envs"),
              nb::arg("num_threads") = 0,
              nb::arg("seed") = 42,
@@ -287,7 +288,8 @@ NB_MODULE(_fiend_cpp, m) {
              nb::arg("max_voluntary_wild") = 4,
              nb::arg("auto_advance_forced") = true,
              nb::arg("auto_reset") = true,
-             nb::arg("include_oracle") = true)
+             nb::arg("include_oracle") = true,
+             nb::arg("force_first_bidder_on_passout") = true)
         .def_prop_ro("num_envs", &fiend::VecEnv::num_envs)
         .def_prop_ro("num_threads", &fiend::VecEnv::num_threads)
         .def_prop_ro("history_window", &fiend::VecEnv::history_window)
@@ -296,6 +298,8 @@ NB_MODULE(_fiend_cpp, m) {
         .def("set_max_voluntary_wild", &fiend::VecEnv::set_max_voluntary_wild, nb::arg("value"))
         .def("set_standard_bid_prob", &fiend::VecEnv::set_standard_bid_prob, nb::arg("prob"))
         .def_prop_ro("standard_bid_prob", &fiend::VecEnv::standard_bid_prob)
+        .def("set_force_first_bidder_on_passout", &fiend::VecEnv::set_force_first_bidder_on_passout, nb::arg("enable"))
+        .def_prop_ro("force_first_bidder_on_passout", &fiend::VecEnv::force_first_bidder_on_passout)
         .def("reset", [](fiend::VecEnv& self) {
             fiend::VecStepBatch batch;
             {
@@ -339,9 +343,13 @@ NB_MODULE(_fiend_cpp, m) {
              const std::array<uint8_t, 3>& opp_counts,
              std::optional<nb::ndarray<const float, nb::shape<15, 3>, nb::c_contig, nb::device::cpu>> ownership_probs,
              int num_worlds,
-             uint64_t seed) {
+             uint64_t seed,
+             std::optional<std::array<uint8_t, 3>> max_wild_cap,
+             std::optional<nb::ndarray<const float, nb::shape<3, 13>, nb::c_contig, nb::device::cpu>> bomb_probs) {
               const float* p_ptr = ownership_probs.has_value() ? ownership_probs->data() : nullptr;
-              auto worlds = fiend::sample_belief_worlds(unseen, opp_counts, p_ptr, num_worlds, seed);
+              const std::array<uint8_t, 3>* w_ptr = max_wild_cap.has_value() ? &(*max_wild_cap) : nullptr;
+              const float* b_ptr = bomb_probs.has_value() ? bomb_probs->data() : nullptr;
+              auto worlds = fiend::sample_belief_worlds(unseen, opp_counts, p_ptr, num_worlds, seed, w_ptr, b_ptr);
               std::vector<uint8_t> flat(static_cast<size_t>(worlds.size()) * 3 * fiend::NUM_RANKS);
               for (size_t w = 0; w < worlds.size(); ++w) {
                   for (size_t j = 0; j < 3; ++j) {
@@ -357,7 +365,9 @@ NB_MODULE(_fiend_cpp, m) {
           nb::arg("opp_counts"),
           nb::arg("ownership_probs") = nb::none(),
           nb::arg("num_worlds") = 16,
-          nb::arg("seed") = 42);
+          nb::arg("seed") = 42,
+          nb::arg("max_wild_cap") = nb::none(),
+          nb::arg("bomb_probs") = nb::none());
 
     nb::class_<fiend::EndgameSolveResult>(m, "EndgameSolveResult")
         .def_ro("outcome", &fiend::EndgameSolveResult::outcome)
@@ -388,12 +398,14 @@ NB_MODULE(_fiend_cpp, m) {
                 uint64_t seed,
                 int history_window,
                 int max_voluntary_wild,
-                int num_threads) {
+                int num_threads,
+                std::optional<nb::ndarray<const float, nb::shape<3, 13>, nb::c_contig, nb::device::cpu>> bomb_probs) {
                  const float* p_ptr = ownership_probs.has_value() ? ownership_probs->data() : nullptr;
+                 const float* b_ptr = bomb_probs.has_value() ? bomb_probs->data() : nullptr;
                  nb::gil_scoped_release release;
                  new (self) fiend::RolloutBatch(
                      root_state, candidate_actions, p_ptr,
-                     num_worlds_per_action, seed, history_window, max_voluntary_wild, num_threads);
+                     num_worlds_per_action, seed, history_window, max_voluntary_wild, num_threads, b_ptr);
              },
              nb::arg("root_state"),
              nb::arg("candidate_actions"),
@@ -402,7 +414,8 @@ NB_MODULE(_fiend_cpp, m) {
              nb::arg("seed") = 42,
              nb::arg("history_window") = 24,
              nb::arg("max_voluntary_wild") = 4,
-             nb::arg("num_threads") = 0)
+             nb::arg("num_threads") = 0,
+             nb::arg("bomb_probs") = nb::none())
         .def_prop_ro("num_candidates", &fiend::RolloutBatch::num_candidates)
         .def_prop_ro("num_worlds_per_action", &fiend::RolloutBatch::num_worlds_per_action)
         .def_prop_ro("total_worlds", &fiend::RolloutBatch::total_worlds)

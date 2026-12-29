@@ -134,7 +134,7 @@ class GameState:
    - **强制规则**：若当前叫分玩家手牌满足 $w(h_p) \ge 2$（双王及以上），其唯一合法动作为 `3`。
    - **终止与确定地主**：
      - 一旦有玩家叫 `3`，立即结束叫分，该玩家成为 `landlord`（`highest_bid = 3`）；
-     - 若 4 人均完成 1 次表态且无人叫 `3`：若 `highest_bid > 0`，则 `highest_bidder` 成为 `landlord`；若 4 人均叫 `0`（流局），则重置牌局重新洗牌发牌。
+     - 若 4 人均完成 1 次表态且无人叫 `3`：若 `highest_bid > 0`，则 `highest_bidder` 成为 `landlord`；若 4 人均叫 `0`（无人叫分），默认按实战规则**由首叫玩家以 `1` 分成为地主**（引擎同时提供 `force_first_bidder_on_passout=False` 兼容开关以支持旧版流局重发）。
    - **底牌交接**：确定 `landlord` 后，8 张 `bottom_cards` 向全员公开并并入 `hands[landlord]`（地主初始 33 张），状态切入 `"PLAYING"`。
    - *(RL 训练开关)*：支持 `bidding_mode = "RANDOM"`，跳过叫分直接随机指定 `landlord`，设 `highest_bid = 1`，并将 `bottom_cards` 公开并入其手牌。
 3. **出牌阶段（Playing）**：

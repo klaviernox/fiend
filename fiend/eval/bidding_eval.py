@@ -96,11 +96,13 @@ class BiddingDuplicateEvaluator:
         num_threads: int = 0,
         history_window: int = 24,
         max_voluntary_wild: int = 4,
+        force_first_bidder_on_passout: bool = True,
     ) -> None:
         self.batch_deals = batch_deals
         self.num_threads = num_threads
         self.history_window = history_window
         self.max_voluntary_wild = max_voluntary_wild
+        self.force_first_bidder_on_passout = force_first_bidder_on_passout
 
     def evaluate(
         self,
@@ -128,6 +130,7 @@ class BiddingDuplicateEvaluator:
             auto_advance_forced=True,
             auto_reset=False,
             include_oracle=False,
+            force_first_bidder_on_passout=self.force_first_bidder_on_passout,
         )
 
         deal_net_scores = []

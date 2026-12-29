@@ -63,7 +63,8 @@ public:
         int max_voluntary_wild = 4,
         bool auto_advance_forced = true,
         bool auto_reset = true,
-        bool include_oracle = true);
+        bool include_oracle = true,
+        bool force_first_bidder_on_passout = true);
 
     ~VecEnv();
 
@@ -101,6 +102,14 @@ public:
     }
     float standard_bid_prob() const noexcept { return standard_bid_prob_; }
 
+    void set_force_first_bidder_on_passout(bool enable) noexcept {
+        force_first_bidder_on_passout_ = enable;
+        for (auto& sl : slots_) {
+            sl.state.force_first_bidder_on_passout = enable;
+        }
+    }
+    bool force_first_bidder_on_passout() const noexcept { return force_first_bidder_on_passout_; }
+
     // Access read-only state for debugging/testing.
     const GameState& state(int env_idx) const { return slots_.at(env_idx).state; }
 
@@ -124,6 +133,7 @@ private:
     bool auto_advance_forced_;
     bool auto_reset_;
     bool include_oracle_;
+    bool force_first_bidder_on_passout_;
 
     std::vector<EnvSlot> slots_;
 

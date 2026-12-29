@@ -99,6 +99,9 @@ public:
     WinnerTeam winner_team = WinnerTeam::NONE;
     int8_t winner_player = -1;
     uint32_t redeal_count = 0;
+    // Web-game Ningbo Doudizhu rule (default true): if all 4 players bid 0, first_bidder
+    // becomes 1-pt landlord immediately instead of redealing.
+    bool force_first_bidder_on_passout = true;
 
     GameState() = default;
 
