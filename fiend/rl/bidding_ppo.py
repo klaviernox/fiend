@@ -131,7 +131,7 @@ def prewarm_bidding_net(
                 )
                 oracle_p_batch.append(encode_oracle_feature(tmp_st))
 
-            chunk_meta.append((bf, mask, int(st.highest_bid)))
+            chunk_meta.append((bf, mask, int(st.highest_bid), int(st.bidding_turns) == 3))
 
         with torch.no_grad():
             o_ll = torch.from_numpy(np.asarray(oracle_ll_batch, dtype=np.float32)).to(dev)
@@ -147,11 +147,15 @@ def prewarm_bidding_net(
         p_peasant_means = (1.0 - p_other_ll_wins).reshape(cur_chunk, mc_completions).mean(axis=1)
 
         for j in range(cur_chunk):
-            bf, mask, hbid = chunk_meta[j]
+            bf, mask, hbid, is_last_bidder = chunk_meta[j]
             p_ll = float(p_ll_means[j])
             p_peas = float(p_peasant_means[j])
-            m_pass = max(1, hbid)
-            ev_pass = (2.0 * p_peas - 1.0) * m_pass
+            if is_last_bidder and hbid == 0:
+                # 4th bidder passing when all 3 previous players passed triggers pass-out (流局): exact 0.0 return
+                ev_pass = 0.0
+            else:
+                m_pass = max(1, hbid)
+                ev_pass = (2.0 * p_peas - 1.0) * m_pass
 
             best_bid = 0 if mask[0] else int(np.flatnonzero(mask)[0])
             best_ev = ev_pass if best_bid == 0 else -1e9
@@ -392,6 +396,8 @@ class JointBidPlayConfig:
     history_arch: str = "gru"
     history_layers: int = 1
     history_heads: int = 4
+    use_aux_belief: bool = False
+    aux_coef: float = 0.25
 
     device: str = "cuda"
     use_bf16: bool = True
@@ -416,6 +422,7 @@ class JointBidPlayTrainer:
             history_layers=cfg.history_layers,
             history_heads=cfg.history_heads,
             max_history_window=max(64, cfg.history_window),
+            use_aux_belief=cfg.use_aux_belief,
         )
         self.actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
         self.critic = OracleCritic(
@@ -761,6 +768,8 @@ class JointBidPlayTrainer:
 
                 pi_sum = 0.0
                 ent_sum = 0.0
+                aux_gain_sum = 0.0
+                aux_bf1_sum = 0.0
                 nb = 0
                 for _ep in range(self.cfg.actor_epochs):
                     for mb in buf.iter_action_budgeted_minibatches(
@@ -771,27 +780,46 @@ class JointBidPlayTrainer:
                     ):
                         opt.zero_grad(set_to_none=True)
                         with amp_ctx:
-                            new_lp, norm_ent = actor.evaluate_actions(
-                                mb.state_feats, mb.history_raw, mb.history_lens,
-                                mb.raw_actions, mb.hands, mb.env_ids, mb.offsets,
-                                mb.chosen_actions, mb.logic_group_ids, mb.action_group_counts,
-                                mb.group_env_ids, mb.num_logic_groups, prior_tau=0.0,
-                            )
+                            if self.cfg.use_aux_belief:
+                                new_lp, norm_ent, aux_loss, aux_m = actor.evaluate_actions_with_aux(
+                                    mb.state_feats, mb.oracle_feats, mb.history_raw, mb.history_lens,
+                                    mb.raw_actions, mb.hands, mb.env_ids, mb.offsets,
+                                    mb.chosen_actions, mb.logic_group_ids, mb.action_group_counts,
+                                    mb.group_env_ids, mb.num_logic_groups, prior_tau=0.0,
+                                )
+                            else:
+                                new_lp, norm_ent = actor.evaluate_actions(
+                                    mb.state_feats, mb.history_raw, mb.history_lens,
+                                    mb.raw_actions, mb.hands, mb.env_ids, mb.offsets,
+                                    mb.chosen_actions, mb.logic_group_ids, mb.action_group_counts,
+                                    mb.group_env_ids, mb.num_logic_groups, prior_tau=0.0,
+                                )
+                                aux_loss = None
+                                aux_m = None
                         log_r = (new_lp - mb.old_log_probs).clamp(-20.0, 20.0)
                         ratio = torch.exp(log_r)
                         s1 = ratio * mb.advantages
                         s2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * mb.advantages
                         pi_loss = -torch.min(s1, s2).mean()
                         ent_loss = norm_ent.mean()
-                        (pi_loss - self.cfg.ent_coef_play * ent_loss).backward()
+                        total_loss = pi_loss - self.cfg.ent_coef_play * ent_loss
+                        if aux_loss is not None and self.cfg.aux_coef > 0.0:
+                            total_loss = total_loss + self.cfg.aux_coef * aux_loss
+                        total_loss.backward()
                         nn.utils.clip_grad_norm_(actor.parameters(), self.cfg.max_grad_norm)
                         opt.step()
                         pi_sum += float(pi_loss.item())
                         ent_sum += float(ent_loss.item())
+                        if aux_m is not None:
+                            aux_gain_sum += aux_m["aux_nll_gain"]
+                            aux_bf1_sum += aux_m["aux_bomb_f1"]
                         nb += 1
                 if nb > 0:
                     metrics[f"{SEAT_NAMES[seat]}/policy_loss"] = pi_sum / nb
                     metrics[f"{SEAT_NAMES[seat]}/norm_logic_entropy"] = ent_sum / nb
+                    if self.cfg.use_aux_belief:
+                        metrics[f"{SEAT_NAMES[seat]}/aux_nll_gain"] = aux_gain_sum / nb
+                        metrics[f"{SEAT_NAMES[seat]}/aux_bomb_f1"] = aux_bf1_sum / nb
 
             o_list = [b.oracle_feats for b in self.play_buffers if len(b) > 0]
             h_list = [b.history_raw for b in self.play_buffers if len(b) > 0]

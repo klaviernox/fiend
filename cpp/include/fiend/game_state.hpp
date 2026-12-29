@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "fiend/move_gen.hpp"
@@ -115,7 +116,9 @@ public:
         int first_bidder_override = -1);
 
     // Initialize a custom playing state (e.g., for endgame puzzles or CLI replay).
-    // Automatically computes played_cards so card conservation holds (if feasible).
+    // If custom_played is omitted, distributes missing cards across players by their
+    // initial hand quotas (33 for landlord, 25 for peasants) while preserving unplayed
+    // bottom-card hard constraints.
     void setup_custom_playing(
         const std::array<CardCount, NUM_PLAYERS>& custom_hands,
         const CardCount& custom_bottom,
@@ -124,7 +127,8 @@ public:
         const Move& desktop_last_move = Move{},
         int desktop_last_player = -1,
         int desktop_pass_count = 0,
-        int bid_val = 1);
+        int bid_val = 1,
+        const std::optional<std::array<CardCount, NUM_PLAYERS>>& custom_played = std::nullopt);
 
     // Legal bids during Phase::BIDDING (returns 1..4 elements from {0, 1, 2, 3}).
     std::vector<int8_t> legal_bids() const;

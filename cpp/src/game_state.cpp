@@ -27,7 +27,8 @@ void GameState::setup_custom_playing(
     const Move& desktop_last_move,
     int desktop_last_player,
     int desktop_pass_count,
-    int bid_val) {
+    int bid_val,
+    const std::optional<std::array<CardCount, NUM_PLAYERS>>& custom_played) {
     phase = Phase::PLAYING;
     bidding_mode = BiddingMode::RANDOM;
     hands = custom_hands;
@@ -48,17 +49,81 @@ void GameState::setup_custom_playing(
     winner_player = -1;
     redeal_count = 0;
 
-    // Populate played_cards[landlord] with any missing cards so unseen_cards stays exact
     for (int p = 0; p < NUM_PLAYERS; ++p) {
         played_cards[p].fill(0);
         passed_min_strength[p].fill(255);
         passed_counts[p].fill(0);
     }
+
+    if (custom_played.has_value()) {
+        played_cards = *custom_played;
+        return;
+    }
+
+    // Distribute missing cards across all 4 seats according to initial hand quotas
+    // (33 for landlord, 25 for each peasant) while preserving unplayed bottom-card constraints.
+    std::array<int, NUM_PLAYERS> quota{};
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        const int init_sz = (p == landlord_idx) ? (HAND_INIT_SIZE + BOTTOM_SIZE) : HAND_INIT_SIZE;
+        const int cur_sz = static_cast<int>(total_cards(hands[p]));
+        quota[p] = std::max(0, init_sz - cur_sz);
+    }
+
+    std::array<int, NUM_RANKS> missing{};
     for (int r = 0; r < NUM_RANKS; ++r) {
         int in_hands = 0;
         for (int p = 0; p < NUM_PLAYERS; ++p) in_hands += hands[p][r];
-        if (in_hands < MAX_COUNTS[r]) {
-            played_cards[landlord][r] = static_cast<uint8_t>(MAX_COUNTS[r] - in_hands);
+        missing[r] = std::max(0, static_cast<int>(MAX_COUNTS[r]) - in_hands);
+    }
+
+    // Pass 1: Any bottom cards no longer held by landlord must have been played by landlord.
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        if (missing[r] <= 0) continue;
+        const int must_ll = std::max(0, static_cast<int>(bottom_cards[r]) - static_cast<int>(hands[landlord_idx][r]));
+        const int assign_ll = std::min(missing[r], must_ll);
+        if (assign_ll > 0) {
+            played_cards[landlord_idx][r] = static_cast<uint8_t>(played_cards[landlord_idx][r] + assign_ll);
+            missing[r] -= assign_ll;
+            quota[landlord_idx] = std::max(0, quota[landlord_idx] - assign_ll);
+        }
+    }
+
+    // Helper: pick seat with largest remaining quota (optionally excluding landlord when protecting bottom cards).
+    auto pick_seat = [&](bool exclude_ll) -> int {
+        int best_p = -1;
+        int best_q = 0;
+        for (int p = 0; p < NUM_PLAYERS; ++p) {
+            if (exclude_ll && p == landlord_idx) continue;
+            if (quota[p] > best_q) {
+                best_q = quota[p];
+                best_p = p;
+            }
+        }
+        return best_p;
+    };
+
+    // Pass 2: First assign ranks present in bottom_cards to peasants so landlord's still-held
+    // bottom cards are not falsely marked as played (preserves bottom-card hard constraint).
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        if (missing[r] <= 0 || bottom_cards[r] == 0) continue;
+        while (missing[r] > 0) {
+            int p = pick_seat(true);
+            if (p < 0) p = pick_seat(false);
+            if (p < 0) p = (landlord_idx + 1) % NUM_PLAYERS;
+            ++played_cards[p][r];
+            --missing[r];
+            if (quota[p] > 0) --quota[p];
+        }
+    }
+
+    // Pass 3: Distribute all remaining missing cards by largest remaining played-card quota.
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        while (missing[r] > 0) {
+            int p = pick_seat(false);
+            if (p < 0) p = (landlord_idx + 1) % NUM_PLAYERS;
+            ++played_cards[p][r];
+            --missing[r];
+            if (quota[p] > 0) --quota[p];
         }
     }
 }

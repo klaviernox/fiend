@@ -110,6 +110,14 @@ class BeliefSearchEngine:
         self.endgame_decisions = 0
         self.total_search_ms = 0.0
 
+    @property
+    def belief_source(self) -> str:
+        if self.belief_net is not None:
+            return "external"
+        if self.cfg.use_actor_aux_belief and all(bool(getattr(a, "use_aux_belief", False)) for a in self.actors):
+            return "aux"
+        return "uniform"
+
     def _to_device(self, arr: np.ndarray, key: str) -> torch.Tensor:
         """Fast numpy -> GPU transfer via reusable pinned host staging buffer when on CUDA."""
         t_cpu = torch.from_numpy(arr)
@@ -293,7 +301,8 @@ class BeliefSearchEngine:
         """Select root candidates and run either uniform or Two-Stage Successive Halving search."""
         cfg = self.cfg
         order = np.argsort(-probs)
-        max_k = cfg.sh_stage1_top_k if cfg.use_successive_halving else cfg.top_k
+        will_run_sh = cfg.use_successive_halving and (cfg.sh_stage1_worlds < cfg.num_worlds)
+        max_k = cfg.sh_stage1_top_k if will_run_sh else cfg.top_k
 
         cand_indices: List[int] = []
         cum_p = 0.0
@@ -305,11 +314,7 @@ class BeliefSearchEngine:
                 break
 
         # Two-Stage Successive Halving when there are more candidates than Stage 2 budget
-        if (
-            cfg.use_successive_halving
-            and len(cand_indices) > cfg.sh_stage2_top_k
-            and cfg.sh_stage1_worlds < cfg.num_worlds
-        ):
+        if will_run_sh and len(cand_indices) > cfg.sh_stage2_top_k:
             s1_actions = [all_actions[idx] for idx in cand_indices]
             s1_evs, s1_eg, s1_sf = self._evaluate_worlds_batched(
                 root_state,

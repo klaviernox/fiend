@@ -43,7 +43,7 @@ cmake --build build
 # 1) 运行 C++ 8 组规则边界用例、200 组穷举交叉校验与 100 万局多线程 Fuzz 压测
 .\build\test_engine.exe 1000000 16
 
-# 2) 运行全套 Python 单元测试（47 项，耗时约 20 秒）
+# 2) 运行全套 Python 单元测试（55 项，耗时约 27 秒）
 pytest -v
 ```
 

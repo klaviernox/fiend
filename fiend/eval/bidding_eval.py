@@ -188,6 +188,18 @@ class BiddingDuplicateEvaluator:
 
                 obs = vec_env.step(actions)
                 obs["_vec_env"] = vec_env
+
+                # Pass-out redeal (流局): settle immediately as 0-score terminal for all 4 players
+                # so asymmetric redeals never inject an unpaired new deal into 4-seat duplicate scoring.
+                newly_redeal = (obs["redealed"][:active_limit] != 0) & (~done_mask[:active_limit])
+                if np.any(newly_redeal):
+                    for env_i_np in np.flatnonzero(newly_redeal):
+                        env_i = int(env_i_np)
+                        a_scores[env_i] = 0
+                        a_was_ll[env_i] = False
+                        game_mults[env_i] = 0
+                    done_mask[:active_limit][newly_redeal] = True
+
                 newly_done = (obs["dones"][:active_limit] != 0) & (~done_mask[:active_limit])
                 if np.any(newly_done):
                     for env_i_np in np.flatnonzero(newly_done):

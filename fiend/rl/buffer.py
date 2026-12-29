@@ -217,7 +217,9 @@ class SeatRolloutBuffer:
                 continue
             same_team = (self.seat_id == 0) == (int(next_rel_seats[env_i]) == 0)
             p_boot = float(bootstrap_p_next[env_i]) if same_team else (1.0 - float(bootstrap_p_next[env_i]))
-            _fill_gae(ep, p_boot, 1.0)
+            # Recover true bid multiplier (1/2/3) from state_feats[:, 800] == highest_bid / 3.0
+            trunc_bid_w = max(1.0, float(round(float(self.state_feats[ep[-1], 800]) * 3.0)))
+            _fill_gae(ep, p_boot, trunc_bid_w)
             self._open_episodes[env_i] = []
 
         assert visited.all(), f"Seat {self.seat_id}: some buffer steps missed GAE computation"

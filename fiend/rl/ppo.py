@@ -115,7 +115,8 @@ class CTDEPPOTrainer:
         frozen_kw = dict(actor_kw, use_aux_belief=False)
         self.actors: List[SeatActor] = [SeatActor(**actor_kw).to(self.device) for _ in range(4)]
         self.frozen_actors: List[SeatActor] = [SeatActor(**frozen_kw).to(self.device) for _ in range(4)]
-        for fa in self.frozen_actors:
+        self.frozen_actors_prev: List[SeatActor] = [SeatActor(**frozen_kw).to(self.device) for _ in range(4)]
+        for fa in self.frozen_actors + self.frozen_actors_prev:
             fa.eval()
             for p in fa.parameters():
                 p.requires_grad_(False)
@@ -180,7 +181,13 @@ class CTDEPPOTrainer:
         )
 
         # Match mode per env: 0 = pure self-play, 1 = Latest LL vs Frozen Peasants, 2 = Frozen LL vs Latest Peasants
+        # Modes & frozen slots only switch at episode boundaries (zero mid-episode opponent swap!)
         self.env_match_mode = np.zeros(cfg.num_envs, dtype=np.int8)
+        self.target_match_mode = np.zeros(cfg.num_envs, dtype=np.int8)
+        self.env_frozen_slot = np.zeros(cfg.num_envs, dtype=np.int8)  # 0=frozen_actors, 1=frozen_actors_prev
+        self._cur_pool_snap_tau: float = 0.0
+        self._prev_pool_snap_tau: float = 0.0
+        self._has_cur_pool_snap: bool = False
         self.total_decision_steps = 0
         self.total_raw_steps = 0
         self.update_count = 0
@@ -217,24 +224,43 @@ class CTDEPPOTrainer:
         return cur_a_lr, cur_c_lr, cur_ent
 
     def _assign_rollout_match_modes(self) -> Tuple[Optional[int], float]:
-        """Assign 80% pure self-play / 20% frozen historical snapshot across envs for this rollout."""
+        """Prepare 80% pure self-play / 20% frozen historical snapshot without mid-episode brain swaps."""
         if len(self.pool) == 0 or self.cfg.selfplay_ratio >= 1.0:
-            self.env_match_mode.fill(0)
+            self.target_match_mode.fill(0)
+            idle = self.obs["history_lens"] == 0
+            self.env_match_mode[idle] = 0
+            self.env_frozen_slot[idle] = 0
             return None, 0.0
+
+        # Preserve current frozen snapshot in frozen_actors_prev for any carry-over mid-episode pool games
+        mid_pool = (self.env_match_mode != 0) & (self.obs["history_lens"] > 0)
+        if self._has_cur_pool_snap and np.any(mid_pool):
+            for dst, src in zip(self.frozen_actors_prev, self.frozen_actors):
+                dst.load_state_dict(src.state_dict())
+                dst.eval()
+            self._prev_pool_snap_tau = self._cur_pool_snap_tau
+            self.env_frozen_slot[mid_pool] = 1
 
         sampled = self.pool.sample_into(self.frozen_actors)
         if sampled is None:
-            self.env_match_mode.fill(0)
+            self.target_match_mode.fill(0)
             return None, 0.0
         snap_step, snap_tau = sampled
+        self._cur_pool_snap_tau = snap_tau
+        self._has_cur_pool_snap = True
+
         n_selfplay = int(round(self.cfg.num_envs * self.cfg.selfplay_ratio))
         n_pool = self.cfg.num_envs - n_selfplay
-        self.env_match_mode[:n_selfplay] = 0
+        self.target_match_mode[:n_selfplay] = 0
         if n_pool > 0:
-            # Split pool envs evenly between Latest=LL (mode 1) and Latest=Peasants (mode 2)
             half = n_pool // 2
-            self.env_match_mode[n_selfplay : n_selfplay + half] = 1
-            self.env_match_mode[n_selfplay + half :] = 2
+            self.target_match_mode[n_selfplay : n_selfplay + half] = 1
+            self.target_match_mode[n_selfplay + half :] = 2
+
+        # Only apply target modes to episodes that haven't started playing yet (history_len == 0)
+        idle = self.obs["history_lens"] == 0
+        self.env_match_mode[idle] = self.target_match_mode[idle]
+        self.env_frozen_slot[idle] = 0
         return snap_step, snap_tau
 
     def _is_env_seat_trainable(self, match_modes: np.ndarray, rel_seats: np.ndarray) -> np.ndarray:
@@ -363,11 +389,16 @@ class CTDEPPOTrainer:
 
                         seat_tr_records.append((seat, tr_envs, w2_local_idx))
 
-                    # Frozen opponent envs for this seat (evaluated at snapshot's own calibrated prior_tau!)
-                    fr_envs = np.flatnonzero(seat_mask & (~trainable_mask))
-                    if len(fr_envs) > 0:
+                    # Frozen opponent envs for this seat (route carry-over episodes to frozen_actors_prev!)
+                    fr_mask = seat_mask & (~trainable_mask)
+                    for slot_id, (fr_net, fr_tau) in enumerate(
+                        ((self.frozen_actors[seat], pool_snap_tau), (self.frozen_actors_prev[seat], self._prev_pool_snap_tau))
+                    ):
+                        fr_envs = np.flatnonzero(fr_mask & (self.env_frozen_slot == slot_id))
+                        if len(fr_envs) == 0:
+                            continue
                         batch = slice_ragged_obs_to_device(obs, fr_envs, self.device, include_groups=False)
-                        c_loc, _ = self.frozen_actors[seat].act(
+                        c_loc, _ = fr_net.act(
                             batch["state_feats"],
                             batch["history_raw"],
                             batch["history_lens"],
@@ -376,7 +407,7 @@ class CTDEPPOTrainer:
                             batch["env_ids"],
                             batch["offsets"],
                             batch["action_group_counts"],
-                            prior_tau=pool_snap_tau,
+                            prior_tau=fr_tau,
                             greedy=False,
                         )
                         fr_envs_t = torch.from_numpy(fr_envs).to(self.device, dtype=torch.long, non_blocking=True)
@@ -418,7 +449,7 @@ class CTDEPPOTrainer:
             rollout_dec_steps += int(is_playing.sum())
             rollout_forced_steps += int(next_obs["forced_steps"].sum())
 
-            # 4. Finalize any completed episodes across all 4 seat buffers
+            # 4. Finalize any completed episodes across all 4 seat buffers & switch modes on episode boundary
             done_envs = np.flatnonzero(next_obs["dones"] != 0)
             for env_i_np in done_envs:
                 env_i = int(env_i_np)
@@ -430,6 +461,13 @@ class CTDEPPOTrainer:
                     ep_finished += 1
                     if wt == int(WinnerTeam.LANDLORD):
                         ep_ll_wins += 1
+                self.env_match_mode[env_i] = self.target_match_mode[env_i]
+                self.env_frozen_slot[env_i] = 0
+
+            redealed_envs = np.flatnonzero(next_obs["redealed"] != 0)
+            if len(redealed_envs) > 0:
+                self.env_match_mode[redealed_envs] = self.target_match_mode[redealed_envs]
+                self.env_frozen_slot[redealed_envs] = 0
 
             self.obs = next_obs
 
@@ -497,11 +535,19 @@ class CTDEPPOTrainer:
             opt = self.actor_opts[seat]
             actor.train()
 
-            # Global per-seat advantage normalization (prevents 0-std on 1-step huge-action minibatches!)
+            # Separate advantage normalization for self-play vs historical-pool buckets so >50% WR vs
+            # weaker historical snapshots never biases pure self-play advantages negative.
             w_adv = buf.advantages * buf.bid_weights
-            adv_mean = float(w_adv.mean())
-            adv_std = float(w_adv.std()) + 1e-8
-            buf.advantages = ((w_adv - adv_mean) / adv_std).astype(np.float32)
+            sp_mask = buf.is_selfplay
+            norm_adv = np.zeros_like(w_adv, dtype=np.float32)
+            for b_mask in (sp_mask, ~sp_mask):
+                cnt = int(b_mask.sum())
+                if cnt >= 2:
+                    sub = w_adv[b_mask]
+                    norm_adv[b_mask] = (sub - float(sub.mean())) / (float(sub.std()) + 1e-8)
+                elif cnt == 1:
+                    norm_adv[b_mask] = 0.0
+            buf.advantages = norm_adv
 
             pi_loss_sum = 0.0
             ent_sum = 0.0
@@ -746,6 +792,13 @@ class CTDEPPOTrainer:
         self.update_count = 0
         self.total_decision_steps = 0
         self.total_raw_steps = 0
+        # Inherit mature checkpoint's calibrated active_prior_tau so warm-start never shocks logits with tau=1.0
+        if "active_prior_tau" in payload:
+            ckpt_tau = float(payload["active_prior_tau"])
+            if ckpt_tau < self.cfg.prior_tau_start:
+                self.cfg.prior_tau_start = ckpt_tau
+            if ckpt_tau < self.cfg.prior_tau_end:
+                self.cfg.prior_tau_end = ckpt_tau
         self.active_prior_tau = self.current_prior_tau()
 
         seeded = 0

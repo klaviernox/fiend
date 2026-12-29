@@ -21,23 +21,30 @@ class PoolSnapshot:
 
 
 class HistoricalOpponentPool:
-    """Manages historical 4-seat Actor snapshots for 80% latest / 20% historical self-play."""
+    """Manages permanent anchor snapshots + recent window + Reservoir historical snapshots."""
 
     def __init__(
         self,
         max_size: int = 20,
         checkpoint_dir: Optional[str | Path] = None,
         seed: int = 1234,
+        anchor_sample_prob: float = 0.25,
     ) -> None:
-        self.max_size = max_size
+        self.max_size = max(1, int(max_size))
+        self.recent_cap = max(1, self.max_size // 2)
+        self.reservoir_cap = max(0, self.max_size - self.recent_cap)
+        self.anchor_sample_prob = float(np.clip(anchor_sample_prob, 0.0, 1.0))
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
         if self.checkpoint_dir is not None:
             self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        self.snapshots: Deque[PoolSnapshot] = deque(maxlen=max_size)
+        self.anchors: List[PoolSnapshot] = []
+        self.snapshots: Deque[PoolSnapshot] = deque(maxlen=self.recent_cap)
+        self.reservoir: List[PoolSnapshot] = []
+        self._total_added: int = 0
         self.rng = np.random.default_rng(seed)
 
     def __len__(self) -> int:
-        return len(self.snapshots)
+        return len(self.anchors) + len(self.snapshots) + len(self.reservoir)
 
     def add_snapshot(
         self,
@@ -52,7 +59,19 @@ class HistoricalOpponentPool:
             for actor in actors
         ]
         tau_val = float(prior_tau)
-        self.snapshots.append(PoolSnapshot(step=step, seat_state_dicts=cpu_dicts, prior_tau=tau_val))
+        snap = PoolSnapshot(step=step, seat_state_dicts=cpu_dicts, prior_tau=tau_val)
+
+        # If recent window is full, promote the evicted snapshot into Reservoir sampling
+        if len(self.snapshots) == self.recent_cap and self.reservoir_cap > 0:
+            evicted = self.snapshots[0]
+            self._total_added += 1
+            if len(self.reservoir) < self.reservoir_cap:
+                self.reservoir.append(evicted)
+            else:
+                j = int(self.rng.integers(self._total_added))
+                if j < self.reservoir_cap:
+                    self.reservoir[j] = evicted
+        self.snapshots.append(snap)
 
         if save_to_disk and self.checkpoint_dir is not None:
             ckpt_path = self.checkpoint_dir / f"ckpt_step_{step:09d}.pt"
@@ -68,21 +87,25 @@ class HistoricalOpponentPool:
         return None
 
     def sample_into(self, target_actors: List[SeatActor]) -> Optional[tuple[int, float]]:
-        """Load a randomly sampled historical snapshot into `target_actors` (in eval mode).
+        """Load a randomly sampled historical or anchor snapshot into `target_actors` (in eval mode).
 
-        Returns `(snapshot_step, snapshot_prior_tau)` or `None` if pool is empty.
+        Permanent anchors are never evicted and are sampled with probability `anchor_sample_prob`
+        whenever dynamic snapshots are also present.
         """
-        if not self.snapshots:
+        dynamic = list(self.snapshots) + self.reservoir
+        if not self.anchors and not dynamic:
             return None
-        idx = int(self.rng.integers(len(self.snapshots)))
-        snap = self.snapshots[idx]
+        if self.anchors and (not dynamic or float(self.rng.random()) < self.anchor_sample_prob):
+            snap = self.anchors[int(self.rng.integers(len(self.anchors)))]
+        else:
+            snap = dynamic[int(self.rng.integers(len(dynamic)))]
         for dst, sd in zip(target_actors, snap.seat_state_dicts):
             getattr(dst, "_orig_mod", dst).load_state_dict(sd, strict=False)
             dst.eval()
         return snap.step, snap.prior_tau
 
     def add_from_checkpoint_path(self, ckpt_path: str | Path) -> bool:
-        """Pre-seed pool in memory from an existing saved checkpoint file (e.g. warm-start anchor)."""
+        """Pre-seed a permanent anchor snapshot in memory from an existing saved checkpoint file."""
         p = Path(ckpt_path)
         if not p.exists():
             return False
@@ -92,7 +115,7 @@ class HistoricalOpponentPool:
         step = int(payload.get("total_decision_steps", payload.get("step", 0)))
         tau = float(payload.get("active_prior_tau", payload.get("prior_tau", 0.0)))
         cpu_dicts = [{k: v.detach().cpu().clone() for k, v in sd.items()} for sd in payload["actors"]]
-        self.snapshots.append(PoolSnapshot(step=step, seat_state_dicts=cpu_dicts, prior_tau=tau))
+        self.anchors.append(PoolSnapshot(step=step, seat_state_dicts=cpu_dicts, prior_tau=tau))
         return True
 
     def reload_from_dir(self, max_step: Optional[int] = None) -> int:

@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--history-window", type=int, default=64)
     p.add_argument("--base-seed", type=int, default=900000)
     p.add_argument("--anchor-elo-b", type=float, default=1365.4, help="Anchor Elo for Agent B (Heuristic=1000, play_v1=1365.4)")
-    p.add_argument("--top-k", type=int, default=8)
+    p.add_argument("--top-k", type=int, default=12)
     p.add_argument("--num-worlds", type=int, default=64)
     p.add_argument("--rollout-depth", type=int, default=8)
     p.add_argument("--num-threads", type=int, default=12)
@@ -75,6 +75,7 @@ def build_agent(
         assert bundle.critic is not None, f"Search requires 'critic' in checkpoint: {spec}"
         scfg = BeliefSearchConfig(
             top_k=args.top_k,
+            sh_stage1_top_k=args.top_k,
             num_worlds=args.num_worlds,
             rollout_depth=args.rollout_depth,
             history_window=args.history_window,

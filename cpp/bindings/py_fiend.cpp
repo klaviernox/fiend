@@ -265,7 +265,8 @@ NB_MODULE(_fiend_cpp, m) {
              nb::arg("last_move") = fiend::Move{},
              nb::arg("last_player") = -1,
              nb::arg("pass_count") = 0,
-             nb::arg("bid_val") = 1)
+             nb::arg("bid_val") = 1,
+             nb::arg("played_cards") = std::nullopt)
         .def("legal_bids", &fiend::GameState::legal_bids)
         .def("step_bid", &fiend::GameState::step_bid, nb::arg("bid"))
         .def("legal_actions", [](const fiend::GameState& st, int max_voluntary_wild) {

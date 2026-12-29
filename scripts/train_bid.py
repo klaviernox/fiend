@@ -58,11 +58,14 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Auto-detect architecture & history_window from play_ckpt
+    # Auto-detect architecture, aux_belief & history_window from play_ckpt
     meta_payload = torch.load(args.play_ckpt, map_location="cpu", weights_only=True)
     mcfg = meta_payload.get("model_config", {})
     acfg = mcfg.get("actor", {}) if isinstance(mcfg, dict) else {}
     hist_win = args.history_window if args.history_window > 0 else int(meta_payload.get("history_window", 24))
+    has_aux = bool(acfg.get("use_aux_belief", False)) or (
+        bool(meta_payload.get("actors")) and ("aux_own_head.weight" in meta_payload["actors"][0])
+    )
 
     cfg = JointBidPlayConfig(
         num_envs=args.num_envs,
@@ -87,6 +90,7 @@ def main() -> None:
         history_arch=str(acfg.get("history_arch", "gru")),
         history_layers=int(acfg.get("history_layers", 1)),
         history_heads=int(acfg.get("history_heads", 4)),
+        use_aux_belief=has_aux,
         seed=args.seed,
         device=args.device,
         use_bf16=not args.no_bf16,

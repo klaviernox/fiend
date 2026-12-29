@@ -132,6 +132,7 @@ class AIInspector:
         self.has_neural_critic = False
         self.has_neural_bidder = False
         self.has_belief_net = False
+        self.has_aux_belief = False
 
         self.actors: List[SeatActor] = []
         self.critic: Optional[OracleCritic] = None
@@ -150,6 +151,7 @@ class AIInspector:
             if bundle.actors:
                 self.actors = bundle.actors
                 self.has_neural_play = True
+                self.has_aux_belief = all(bool(getattr(a, "use_aux_belief", False)) for a in self.actors)
                 self.prior_tau = bundle.prior_tau
             if bundle.critic is not None:
                 self.critic = bundle.critic
@@ -216,21 +218,50 @@ class AIInspector:
         chosen = int(self.heuristic_bidder.select_bids(obs_stub, np.array([0], dtype=np.int64))[0])
         return chosen, [(b, 1.0 if b == chosen else 0.0) for b in lb], None
 
+    @property
+    def belief_label(self) -> str:
+        if self.has_belief_net:
+            return "外部BeliefNet"
+        if self.has_aux_belief:
+            return "内置Aux"
+        return "均匀"
+
     @torch.no_grad()
     def inspect_belief(self, st: GameState) -> Optional[List[str]]:
-        """Return concise opponent hand & bomb-threat summary predicted by BeliefNet (imperfect info)."""
-        if not self.has_belief_net or self.belief_net is None or st.phase != Phase.PLAYING:
+        """Return concise opponent hand & bomb-threat summary predicted by BeliefNet or SeatActor aux head."""
+        if st.phase != Phase.PLAYING:
             return None
+        if not self.has_belief_net and not self.has_aux_belief:
+            return None
+
         s_feat = torch.from_numpy(encode_state_feature(st)).unsqueeze(0).to(self.device)
         h_raw, h_len = encode_history_raw(st, self.history_window)
         h_t = torch.from_numpy(h_raw).unsqueeze(0).to(self.device)
         hl_t = torch.tensor([h_len], dtype=torch.int32, device=self.device)
-        pred = self.belief_net.predict_full(s_feat, h_t, hl_t)
-        exp_c = pred["expected_counts"][0].cpu().numpy()   # [3, 15]
-        bomb_p = pred["bomb_probs"][0].cpu().numpy()       # [3, 13]
 
         p = int(st.current_player)
         ll = int(st.landlord)
+        if self.has_belief_net and self.belief_net is not None:
+            pred = self.belief_net.predict_full(s_feat, h_t, hl_t)
+            exp_c = pred["expected_counts"][0].cpu().numpy()   # [3, 15]
+            bomb_p = pred["bomb_probs"][0].cpu().numpy()       # [3, 13]
+        else:
+            rel_seat = (p - ll + 4) % 4
+            actor = self.actors[rel_seat]
+            bb = actor.encode_backbone(s_feat, h_t, hl_t)
+            own_p_t, bomb_p_t = actor.predict_aux_belief_full(bb)
+            own_p = own_p_t[0].cpu().numpy()    # [15, 3]
+            bomb_p = bomb_p_t[0].cpu().numpy()  # [3, 13]
+            # Expected opponent card counts = unseen[r] * own_p[r, j]
+            from fiend import MAX_COUNTS
+            unseen = np.array(
+                [
+                    max(0, int(MAX_COUNTS[r]) - int(st.hands[p][r]) - sum(int(st.played_cards[q][r]) for q in range(4)))
+                    for r in range(15)
+                ],
+                dtype=np.float32,
+            )
+            exp_c = (unseen[:, None] * own_p).T  # [3, 15]
         lines: List[str] = []
         for rel in range(1, 4):
             q = (p + rel) % 4
@@ -345,18 +376,23 @@ def load_endgame_puzzle(st: GameState, path: str | Path) -> None:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     hands = [parse_cards_text(h) if isinstance(h, str) else list(h) for h in data["hands"]]
     bottom = parse_cards_text(data.get("bottom_cards", "")) if isinstance(data.get("bottom_cards", ""), str) else list(data["bottom_cards"])
+    played = None
+    if "played_cards" in data and data["played_cards"] is not None:
+        played = [parse_cards_text(c) if isinstance(c, str) else list(c) for c in data["played_cards"]]
     st.setup_custom_playing(
         hands,
         bottom,
         landlord=int(data.get("landlord", 0)),
         current_player=int(data.get("current_player", 0)),
         bid_val=int(data.get("bid", 1)),
+        played_cards=played,
     )
 
 
 def run_cli(args: argparse.Namespace) -> None:
     search_cfg = BeliefSearchConfig(
         top_k=args.search_top_k,
+        sh_stage1_top_k=args.search_top_k,
         num_worlds=args.search_worlds,
         rollout_depth=args.search_depth,
         use_endgame_solver=not args.no_endgame,
@@ -382,9 +418,9 @@ def run_cli(args: argparse.Namespace) -> None:
 
     print("=" * 72)
     search_tag = (
-        f"搜索开(W={args.search_worlds},D={args.search_depth},Belief={'有' if inspector.has_belief_net else '均匀'})"
+        f"搜索开(K={args.search_top_k},W={args.search_worlds},D={args.search_depth},Belief={inspector.belief_label})"
         if inspector.search_engine is not None
-        else "纯策略直推"
+        else f"纯策略直推(Belief={inspector.belief_label})"
     )
     print(
         f"宁波斗地主 CLI | 模型: {args.ckpt or 'HeuristicBot(内置)'} | {search_tag} | "
@@ -457,7 +493,7 @@ def run_cli(args: argparse.Namespace) -> None:
                     print("  " + render_winrate_sparkline(ll_curve))
                 belief_lines = inspector.inspect_belief(st)
                 if belief_lines:
-                    print("  [BeliefNet 对手手牌推断]:")
+                    print(f"  [{inspector.belief_label} 对手手牌推断]:")
                     for bl in belief_lines:
                         print(f"    {bl}")
                 sres = inspector.last_search_result
@@ -547,7 +583,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ckpt", type=str, default="", help="模型 Checkpoint 路径 (留空则使用内置 HeuristicBot)")
     p.add_argument("--belief-ckpt", type=str, default="", help="可选 BeliefNet Checkpoint 路径")
     p.add_argument("--search", action="store_true", help="启用推理期 Belief-Guided 搜索 + C++ 残局求解器")
-    p.add_argument("--search-top-k", type=int, default=8, help="搜索评估的 Top-K 候选动作数")
+    p.add_argument("--search-top-k", type=int, default=12, help="搜索评估的 Top-K 候选动作数")
     p.add_argument("--search-worlds", type=int, default=64, help="每个候选动作采样的对手手牌世界数 W")
     p.add_argument("--search-depth", type=int, default=8, help="GPU 批量前瞻步数 D")
     p.add_argument("--no-endgame", action="store_true", help="禁用 C++ 残局精确 Alpha-Beta 求解器")
