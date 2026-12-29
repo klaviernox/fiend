@@ -85,9 +85,9 @@ python scripts/train_play.py `
   --standard-bid-prob 0.8 --bidder-ckpt checkpoints/fiend_v2_joint/latest.pt `
   --prior-tau-start 0.0 --prior-tau-end 0.0
 
-# 5) 两级软筛选 Search-to-Policy 蒸馏（分片落盘 + 自动门控两轮 Expert Iteration）
+# 5) 两级软筛选 Search-to-Policy 蒸馏（分片落盘 + 自动门控两轮 Expert Iteration，自动保留 bidder）
 python scripts/run_exit_overnight.py `
-  --run-prefix fiend_v2_exit --base-ckpt checkpoints/fiend_v2_aux/latest.pt `
+  --run-prefix fiend_v3_exit --base-ckpt checkpoints/fiend_v3_joint/best_joint.pt `
   --iter1-samples 250000 --iter2-samples 250000 --shard-size 25000
 
 # 启动 TensorBoard 实时查看曲线
@@ -120,20 +120,18 @@ python scripts/bench_v2_perf.py
 ## 5. 交互式 CLI 与 X-Ray 透视复盘
 
 ```powershell
-# 1) 人类执 0 号位完整含叫分实战（v2 一体化权重 + BeliefNet v2 + 连续减半搜索 + 残局求解）
+# 1) 人类执 0 号位完整含叫分实战（v3 单文件一体化权重，内置 Aux 信念头 + 连续减半搜索，无需额外 BeliefNet）
 python fiend/cli/play.py `
-  --ckpt checkpoints/fiend_v2_joint/latest.pt `
-  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
+  --ckpt checkpoints/fiend_v3_joint/best_joint.pt `
   --search --mode standard --seat 0 --xray --device cuda
 
 # 2) 纯 AI 4 席位观战复盘（纯策略直推，可不占 GPU）
-python fiend/cli/play.py --ckpt checkpoints/fiend_v2_joint/latest.pt --watch --xray --device cpu
+python fiend/cli/play.py --ckpt checkpoints/fiend_v3_joint/best_joint.pt --watch --xray --device cpu
 
-# 3) 导入自定义残局 JSON 分析（不传 --ckpt 时自动回退至内置 HeuristicBot）
+# 3) 导入自定义残局 JSON 分析（明牌残局题可加 --endgame 开启 C++ Alpha-Beta 求解）
 python fiend/cli/play.py `
-  --ckpt checkpoints/fiend_v2_joint/latest.pt `
-  --belief-ckpt checkpoints/belief_v2/best_belief.pt `
-  --search --puzzle examples/endgame_puzzle.json --seat 0 --xray --device cuda
+  --ckpt checkpoints/fiend_v3_joint/best_joint.pt `
+  --search --endgame --puzzle examples/endgame_puzzle.json --seat 0 --xray --device cuda
 ```
 
 交互模式内支持指令：`动作编号`、`p`（过牌）、`hint`（AI 支招）、`list [牌型词]`（筛选动作列表）、`xray`（热切换透视面板）、`q`（退出）。

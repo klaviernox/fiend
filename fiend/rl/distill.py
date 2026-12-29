@@ -407,26 +407,41 @@ def collect_search_distill_dataset(
                         continue
 
                     own_probs_batch: Optional[np.ndarray] = None
+                    bomb_probs_batch: Optional[np.ndarray] = None
                     if engine.belief_net is not None:
                         sub_idx = torch.tensor([it[0] for it in need_search_local], dtype=torch.long, device=device)
-                        own_probs_batch = (
-                            engine.belief_net.predict_ownership_probs(
+                        if engine.cfg.use_bomb_clustering:
+                            own_t, bomb_t = engine.belief_net.predict_belief_full(
                                 sb["state_feats"][sub_idx],
                                 sb["history_raw"][sub_idx],
                                 sb["history_lens"][sub_idx],
                             )
-                            .cpu()
-                            .numpy()
-                            .astype(np.float32, copy=False)
-                        )
+                            own_probs_batch = own_t.cpu().numpy().astype(np.float32, copy=False)
+                            bomb_probs_batch = bomb_t.cpu().numpy().astype(np.float32, copy=False)
+                        else:
+                            own_probs_batch = (
+                                engine.belief_net.predict_ownership_probs(
+                                    sb["state_feats"][sub_idx],
+                                    sb["history_raw"][sub_idx],
+                                    sb["history_lens"][sub_idx],
+                                )
+                                .cpu()
+                                .numpy()
+                                .astype(np.float32, copy=False)
+                            )
                     elif use_aux and backbone_h is not None:
                         sub_idx = torch.tensor([it[0] for it in need_search_local], dtype=torch.long, device=device)
-                        own_probs_batch = (
-                            actor.predict_aux_ownership_probs(backbone_h[sub_idx])
-                            .cpu()
-                            .numpy()
-                            .astype(np.float32, copy=False)
-                        )
+                        if engine.cfg.use_bomb_clustering:
+                            own_t, bomb_t = actor.predict_aux_belief_full(backbone_h[sub_idx])
+                            own_probs_batch = own_t.cpu().numpy().astype(np.float32, copy=False)
+                            bomb_probs_batch = bomb_t.cpu().numpy().astype(np.float32, copy=False)
+                        else:
+                            own_probs_batch = (
+                                actor.predict_aux_ownership_probs(backbone_h[sub_idx])
+                                .cpu()
+                                .numpy()
+                                .astype(np.float32, copy=False)
+                            )
 
                     for b_pos, (j, env_i, p_slice, greedy_idx) in enumerate(need_search_local):
                         if total_collected >= cfg.target_samples:
@@ -436,9 +451,12 @@ def collect_search_distill_dataset(
                         if len(all_acts) != len(p_slice):
                             continue
                         own_p = own_probs_batch[b_pos] if own_probs_batch is not None else None
+                        bomb_p = bomb_probs_batch[b_pos] if bomb_probs_batch is not None else None
                         acting_is_ll = (seat == 0)
                         best_idx, scored, used_eg, solved_frac = engine._select_and_evaluate_candidates(
-                            st_ref, all_acts, p_slice, own_p, acting_is_ll, max_voluntary_wild=cfg.max_voluntary_wild
+                            st_ref, all_acts, p_slice, own_p, acting_is_ll,
+                            max_voluntary_wild=cfg.max_voluntary_wild,
+                            bomb_probs=bomb_p,
                         )
 
                         cand_idx_arr = np.array([x[0] for x in scored], dtype=np.int32)
