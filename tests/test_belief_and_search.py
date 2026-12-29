@@ -513,3 +513,9 @@ def test_successive_halving_calibrates_eliminated_below_last_finalist():
         assert elim[3] <= last_fin_comb - 1e-3 + 1e-6, f"Eliminated move {elim} not below last finalist {last_fin_comb}"
     # 4) Relative gaps among eliminated moves preserved (not piled onto one value)
     assert scored[3][3] > scored[4][3] > scored[5][3]
+
+
+def test_default_endgame_solver_disabled():
+    from fiend.rl.distill import DistillCollectConfig
+    assert BeliefSearchConfig().use_endgame_solver is False
+    assert DistillCollectConfig().use_endgame_solver is False

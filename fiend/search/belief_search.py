@@ -41,7 +41,7 @@ class BeliefSearchConfig:
     sh_stage1_depth: int = 4            # Lookahead plies in Stage 1
     sh_stage2_top_k: int = 3            # Finalists promoted to full (num_worlds, rollout_depth)
     sh_margin: float = 0.03             # Promote up to sh_stage2_top_k+1 if within margin of Stage 1 best
-    use_endgame_solver: bool = True     # Switch to exact C++ Alpha-Beta solver in endgame
+    use_endgame_solver: bool = False    # Opt-in C++ Alpha-Beta solver (off by default to avoid Strategy Fusion in imperfect-info play)
     endgame_card_threshold: int = 32    # Trigger endgame solver when total cards across 4 players <= threshold
     endgame_max_nodes: int = 120000     # Per-world node budget for C++ endgame solver
     endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver

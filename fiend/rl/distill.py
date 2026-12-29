@@ -41,7 +41,8 @@ class DistillCollectConfig:
     midgame_hi: float = 0.88
     endgame_card_threshold: int = 32
     shard_size: int = 25_000
-    # Teacher search settings (fast & accurate SH + exact 32-card Alpha-Beta)
+    # Teacher search settings (fast & accurate imperfect-info SH; endgame Alpha-Beta opt-in)
+    use_endgame_solver: bool = False
     sh_stage1_top_k: int = 12
     sh_stage1_worlds: int = 12
     sh_stage1_depth: int = 4
@@ -207,7 +208,7 @@ def collect_search_distill_dataset(
         sh_stage1_worlds=cfg.sh_stage1_worlds,
         sh_stage1_depth=cfg.sh_stage1_depth,
         sh_stage2_top_k=cfg.sh_stage2_top_k,
-        use_endgame_solver=True,
+        use_endgame_solver=cfg.use_endgame_solver,
         endgame_card_threshold=cfg.endgame_card_threshold,
         use_actor_aux_belief=True,
         history_window=cfg.history_window,

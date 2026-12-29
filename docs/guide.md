@@ -105,7 +105,7 @@ python scripts/eval_match.py `
   --agent-b checkpoints/play_v1/best_vs_heuristic.pt `
   --mode random --num-deals 1000 --anchor-elo-b 1365.4
 
-# 2) 完整含叫分搜索复式评测（默认连续减半 SH 12x16->3x64, D=8 + EG=32）
+# 2) 完整含叫分搜索复式评测（默认连续减半 SH 12x16->3x64, D=8，纯不完美信息前瞻）
 python scripts/bench_search.py `
   --play-ckpt checkpoints/fiend_v2_joint/latest.pt `
   --belief-ckpt checkpoints/belief_v2/best_belief.pt `
@@ -145,9 +145,9 @@ python fiend/cli/play.py `
 - **两阶段连续减半（默认开启，可用 `--no-sh` 关闭）**：当候选数 $> 3$ 时，Stage 1 先以 `(K=12, W=16, D=4)` 宽扫全候选，再将算力集中至前 3 名决赛候选深搜 `(W=64, D=8)`；高置信度步（Top-1 $\ge 0.97$ 且非残局）自动跳过搜索；残局高完成度下先验权重自动降为 `0.002` 纯平局裁决项，确保绝不压制精确残局解。
 - **`W` (`--search-worlds`)**：平行世界数（公共随机数 CRN），控制蒙特卡洛方差（$\text{SE} \propto 1/\sqrt{W}$），在 GPU 上呈**显著亚线性**扩展。
 - **`D` (`--search-depth`)**：GPU 批量 `Batched4SeatActor` 前瞻有效决策步数，控制叶子估值偏差，耗时随 `D` 近似线性增长。
-- **`EG` (`endgame_card_threshold`)**：四家总余牌不高于该阈值（默认 `32`）时触发 C++ POD Alpha-Beta 精确胜负求解，未收束世界无缝回退至神经网络前瞻。
+- **`EG` (`--endgame` / `endgame_card_threshold`)**：可选 C++ POD Alpha-Beta 明牌残局精确求解器（**默认关闭**，避免不完美信息实战中的 Strategy Fusion 策略融合偏差）；分析明牌残局或复盘时可通过 `--endgame` 显式启用，四家总余牌不高于阈值（默认 `32`）时触发，未收束世界无缝回退至神经网络前瞻。
 
 | 使用场景 | 推荐配置 | 实测单次搜索 / 全步耗时（v2 大模型, RTX 5070 Ti） | 说明 |
 | :--- | :---: | :---: | :--- |
-| **默认实战 / 复式评测** | **`SH(12×16→3×64, D=8) + EG(32)`** | **~54 ms / ~15 ms** | 覆盖 12 候选 + 2 轮深搜 + 32 张残局精确解，极速无感 |
-| **极限长思考（1–3s 预算）** | `SH(12×24→4×96, D=8) + EG(34)` | ~90–120 ms / ~22 ms | 更低采样方差与更大残局精确解覆盖，仍远低于 1 秒上限 |
+| **默认实战 / 复式评测** | **`SH(12×16→3×64, D=8)`（`use_endgame_solver=False`）** | **~54 ms / ~15 ms** | 覆盖 12 候选 + 2 轮不完美信息深搜，无策略融合偏差，极速无感 |
+| **极限长思考（1–3s 预算）** | `SH(12×24→4×96, D=8)` | ~90–120 ms / ~22 ms | 更低采样方差，仍远低于 1 秒上限；明牌残局题可另加 `--endgame` |

@@ -395,7 +395,7 @@ def run_cli(args: argparse.Namespace) -> None:
         sh_stage1_top_k=args.search_top_k,
         num_worlds=args.search_worlds,
         rollout_depth=args.search_depth,
-        use_endgame_solver=not args.no_endgame,
+        use_endgame_solver=bool(args.endgame) and (not args.no_endgame),
     )
     inspector = AIInspector(
         ckpt_path=args.ckpt or None,
@@ -582,11 +582,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="FIEND: 宁波斗地主终端人机对战与 AI 思考透视复盘工具")
     p.add_argument("--ckpt", type=str, default="", help="模型 Checkpoint 路径 (留空则使用内置 HeuristicBot)")
     p.add_argument("--belief-ckpt", type=str, default="", help="可选 BeliefNet Checkpoint 路径")
-    p.add_argument("--search", action="store_true", help="启用推理期 Belief-Guided 搜索 + C++ 残局求解器")
+    p.add_argument("--search", action="store_true", help="启用推理期 Belief-Guided 蒙特卡洛前瞻搜索")
     p.add_argument("--search-top-k", type=int, default=12, help="搜索评估的 Top-K 候选动作数")
     p.add_argument("--search-worlds", type=int, default=64, help="每个候选动作采样的对手手牌世界数 W")
     p.add_argument("--search-depth", type=int, default=8, help="GPU 批量前瞻步数 D")
-    p.add_argument("--no-endgame", action="store_true", help="禁用 C++ 残局精确 Alpha-Beta 求解器")
+    p.add_argument("--endgame", action="store_true", help="显式启用 C++ 残局精确 Alpha-Beta 求解器（明牌残局复盘可选，默认关闭）")
+    p.add_argument("--no-endgame", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--seat", type=int, default=0, choices=[0, 1, 2, 3], help="人类玩家座位 (0..3)")
     p.add_argument("--watch", action="store_true", help="纯 AI 4 席位观战复盘模式")
     p.add_argument("--mode", type=str, default="random", choices=["random", "standard"], help="对局模式")

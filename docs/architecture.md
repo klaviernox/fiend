@@ -109,6 +109,7 @@ flowchart LR
     $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln \max\!\left(p_{\min},\; P_\theta(a_k \mid s)\right)$$
   - 在 RTX 5070 Ti 上，v2 大模型（`6.26M` 参数、`L=64`）全流程搜索单次约 **`52.4~56.1 ms`**（全步均值 **`15.1~15.7 ms`**）。
 
-### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`）
-- 当四家总余牌 $\le 32$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。
+### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`，可选开关）
+- 当显式启用 `use_endgame_solver=True` 且四家总余牌 $\le 32$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行全知明牌两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。
 - 采用 **72 字节零堆分配 POD `EndgameBoard`** 与 **64 层预分配动作缓冲**（彻底消除递归拷贝 `GameState::history` 的堆分配开销），内置 **131,072 槽时间戳置换表**（记录最佳反制着法 `best_sig` 用于着法重排）、杀手启发式（Killer Moves）、历史启发式、一步清空直胜剪枝与残牌队友放走优先排序。
+- **默认关闭说明**：常规不完美信息实战中默认 `use_endgame_solver=False`。实测消融（见 [benchmarks.md](benchmarks.md) 第 5.5 节）表明，明牌 Minimax 会引入策略融合偏差（Strategy Fusion，假设三名农民彼此明牌透视配合）并受限于 `endgame_max_vol_wild=1` 截断，直接用不完美信息 8-ply `Batched4SeatActor` 前瞻反而胜率更高且略快；该求解器保留供明牌残局题与复盘分析通过 `--endgame` 显式开启。

@@ -52,7 +52,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prior-weight", type=float, default=0.01)
     p.add_argument("--endgame-threshold", type=int, default=32)
     p.add_argument("--endgame-max-nodes", type=int, default=120000)
-    p.add_argument("--no-endgame", action="store_true")
+    p.add_argument("--endgame", action="store_true", help="Opt-in C++ Alpha-Beta endgame solver (disabled by default)")
+    p.add_argument("--no-endgame", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-belief", action="store_true", help="Ablation: use uniform determinizer instead of BeliefNet")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on search actors & critic")
     p.add_argument("--history-window", type=int, default=64)
@@ -91,7 +92,7 @@ def main() -> None:
         sh_stage1_depth=args.sh_stage1_d,
         sh_stage2_top_k=args.sh_stage2_k,
         prior_weight=args.prior_weight,
-        use_endgame_solver=not args.no_endgame,
+        use_endgame_solver=bool(args.endgame) and (not args.no_endgame),
         endgame_card_threshold=args.endgame_threshold,
         endgame_max_nodes=args.endgame_max_nodes,
         history_window=args.history_window,
