@@ -443,11 +443,10 @@ def collect_search_distill_dataset(
                         cand_idx_arr = np.array([x[0] for x in scored], dtype=np.int32)
                         cand_pr_arr = np.array([x[1] for x in scored], dtype=np.float32)
                         cand_ev_arr = np.array([x[2] for x in scored], dtype=np.float32)
-                        # Exact Search combine_score; clamp non-best candidates below best_comb so Stage-1 noise never outranks Stage-2 winner
+                        # BeliefSearchEngine already mean-shift calibrates eliminated Stage-1 moves
+                        # strictly below the last Stage-2 finalist; preserve true gaps directly.
                         cand_comb_arr = np.array([x[3] for x in scored], dtype=np.float32)
                         best_comb = float(cand_comb_arr[0])
-                        if len(cand_comb_arr) > 1:
-                            cand_comb_arr[1:] = np.minimum(cand_comb_arr[1:], best_comb - 1e-5)
 
                         ev_map = {x[0]: float(x[2]) for x in scored}
                         best_ev = float(scored[0][2])

@@ -161,6 +161,7 @@ class BeliefSearchEngine:
         num_worlds_override: Optional[int] = None,
         rollout_depth_override: Optional[int] = None,
         bomb_probs: Optional[np.ndarray] = None,
+        seed_override: Optional[int] = None,
     ) -> Tuple[np.ndarray, bool, float]:
         """Run C++ RolloutBatch + GPU lookahead / EndgameSolver -> win_probs [K]."""
         cfg = self.cfg
@@ -168,7 +169,7 @@ class BeliefSearchEngine:
         W = cfg.num_worlds if num_worlds_override is None else int(num_worlds_override)
         D = cfg.rollout_depth if rollout_depth_override is None else int(rollout_depth_override)
         M = K * W
-        seed = int(self._rng.integers(1, 2**62))
+        seed = int(self._rng.integers(1, 2**62)) if seed_override is None else int(seed_override)
 
         batch_cpp = RolloutBatch(
             root_state=root_state,
@@ -319,6 +320,8 @@ class BeliefSearchEngine:
 
         # Two-Stage Successive Halving when there are more candidates than Stage 2 budget
         if will_run_sh and len(cand_indices) > cfg.sh_stage2_top_k:
+            # Share one seed across Stage 1 & Stage 2 so Stage 2's first W1 worlds form a paired CRN prefix
+            sh_seed = int(self._rng.integers(1, 2**62))
             s1_actions = [all_actions[idx] for idx in cand_indices]
             s1_evs, s1_eg, s1_sf = self._evaluate_worlds_batched(
                 root_state,
@@ -329,6 +332,7 @@ class BeliefSearchEngine:
                 num_worlds_override=cfg.sh_stage1_worlds,
                 rollout_depth_override=min(cfg.sh_stage1_depth, cfg.rollout_depth),
                 bomb_probs=bomb_probs,
+                seed_override=sh_seed,
             )
             s1_scored = [
                 (
@@ -357,18 +361,34 @@ class BeliefSearchEngine:
                 num_worlds_override=cfg.num_worlds,
                 rollout_depth_override=cfg.rollout_depth,
                 bomb_probs=bomb_probs,
+                seed_override=sh_seed,
             )
             finalist_map = {idx: float(s2_evs[k]) for k, idx in enumerate(finalists)}
-            scored = []
+            s1_ev_map = {idx: ev1 for (idx, _pr, ev1, _c1) in s1_scored}
+
+            # Mean-shift calibrate eliminated Stage-1 moves onto Stage-2 scale and cap strictly below
+            # the last Stage-2 finalist so eliminated moves never outrank or tie finalists in distillation.
+            delta_ev = float(np.mean([finalist_map[idx] - s1_ev_map[idx] for idx in finalists]))
+            fin_scored: List[Tuple[int, float, float, float]] = []
+            for idx in finalists:
+                pr = float(probs[idx])
+                ev2 = finalist_map[idx]
+                comb2 = self._combine_score(ev2, pr, s2_sf)
+                fin_scored.append((idx, pr, ev2, comb2))
+            fin_scored.sort(key=lambda x: -x[3])
+            min_fin_comb = fin_scored[-1][3]
+            min_fin_ev = min(x[2] for x in fin_scored)
+
+            elim_scored: List[Tuple[int, float, float, float]] = []
             for idx, pr, ev1, _ in s1_scored:
-                is_fin = idx in finalist_map
-                ev = finalist_map[idx] if is_fin else ev1
-                sf_use = s2_sf if is_fin else s1_sf
-                comb = self._combine_score(ev, pr, sf_use)
-                # Keep finalists ranked ahead of eliminated Stage-1 moves unless tie
-                scored.append((idx, pr, ev, comb, is_fin))
-            scored.sort(key=lambda x: (not x[4], -x[3]))
-            out_scored = [(idx, pr, ev, comb) for (idx, pr, ev, comb, _) in scored]
+                if idx in finalist_map:
+                    continue
+                ev_cal = min(float(np.clip(ev1 + delta_ev, 0.0, 1.0)), min_fin_ev)
+                comb_cal = min(self._combine_score(ev_cal, pr, s2_sf), min_fin_comb - 1e-3)
+                elim_scored.append((idx, pr, ev_cal, comb_cal))
+            elim_scored.sort(key=lambda x: -x[3])
+
+            out_scored = fin_scored + elim_scored
             return out_scored[0][0], out_scored, (s1_eg or s2_eg), max(s1_sf, s2_sf)
 
         # Direct single-stage search (either SH disabled or <= sh_stage2_top_k plausible candidates)

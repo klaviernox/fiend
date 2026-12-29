@@ -458,3 +458,58 @@ def test_web_game_passout_rule_default_and_legacy_switch():
     for _ in range(4):
         assert st.step_bid(0)
     assert st.phase == Phase.BIDDING and st.redeal_count == 1
+
+
+def test_successive_halving_calibrates_eliminated_below_last_finalist():
+    """SH must share seed across stages, mean-shift calibrate eliminated moves, and cap below last finalist."""
+    actors = [SeatActor(hist_dim=16, backbone_dim=32, embed_dim=16, num_res_blocks=1).eval() for _ in range(4)]
+    critic = OracleCritic(hist_dim=16, backbone_dim=32, num_res_blocks=1).eval()
+    cfg = BeliefSearchConfig(
+        use_successive_halving=True,
+        sh_stage1_top_k=6,
+        sh_stage1_worlds=12,
+        sh_stage2_top_k=3,
+        sh_margin=0.0,
+        num_worlds=32,
+        rollout_depth=6,
+        top_p=1.0,
+        use_endgame_solver=False,
+        use_bf16=False,
+    )
+    eng = BeliefSearchEngine(actors, critic, cfg=cfg, device="cpu")
+
+    seen_seeds = []
+    call_no = {"n": 0}
+
+    def fake_eval(
+        root_state, candidate_actions, ownership_probs, acting_is_ll,
+        max_voluntary_wild=4, num_worlds_override=None, rollout_depth_override=None,
+        bomb_probs=None, seed_override=None,
+    ):
+        seen_seeds.append(seed_override)
+        call_no["n"] += 1
+        if call_no["n"] == 1:
+            # Favorable Stage-1 sample: finalists 0,1,2 get 0.70,0.68,0.67; eliminated 3,4,5 get 0.66,0.64,0.60
+            return np.array([0.70, 0.68, 0.67, 0.66, 0.64, 0.60], dtype=np.float32), False, 0.0
+        # Unfavorable Stage-2 sample: finalists 0,1,2 drop to 0.52,0.50,0.48
+        return np.array([0.52, 0.50, 0.48], dtype=np.float32), False, 0.0
+
+    eng._evaluate_worlds_batched = fake_eval  # type: ignore[method-assign]
+    st = GameState()
+    st.reset(55, BiddingMode.RANDOM)
+    acts = st.legal_actions()[:6]
+    probs = np.full(6, 1.0 / 6.0, dtype=np.float32)
+
+    best_idx, scored, _, _ = eng._select_and_evaluate_candidates(st, acts, probs, None, True)
+    assert best_idx == 0
+    # 1) Same seed passed to Stage 1 and Stage 2
+    assert len(seen_seeds) == 2 and seen_seeds[0] is not None and seen_seeds[0] == seen_seeds[1]
+    # 2) Finalists keep exact Stage-2 EVs: 0.52, 0.50, 0.48
+    assert [x[0] for x in scored[:3]] == [0, 1, 2]
+    assert np.allclose([x[2] for x in scored[:3]], [0.52, 0.50, 0.48], atol=1e-5)
+    # 3) Eliminated moves are shifted (~0.477, 0.457, 0.417) and STRICTLY below last Stage-2 finalist (not best_comb - 1e-5!)
+    last_fin_comb = scored[2][3]
+    for elim in scored[3:]:
+        assert elim[3] <= last_fin_comb - 1e-3 + 1e-6, f"Eliminated move {elim} not below last finalist {last_fin_comb}"
+    # 4) Relative gaps among eliminated moves preserved (not piled onto one value)
+    assert scored[3][3] > scored[4][3] > scored[5][3]
