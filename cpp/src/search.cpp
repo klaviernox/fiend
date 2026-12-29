@@ -656,8 +656,53 @@ RolloutBatch::RolloutBatch(
         }
     }
 
+    // Convert total unseen ownership probabilities q_{r,j} = E[y_{j,r}] / U_r into
+    // conditional residual probabilities q^{rem}_{r,j} over sample_unseen[r] = U_r - known_ll[r]
+    // so locked bottom cards known_ll[r] are NOT double-counted during sampling.
+    std::array<float, NUM_RANKS * 3> adjusted_probs{};
+    const float* effective_probs = ownership_probs_15x3;
+    if (ownership_probs_15x3 != nullptr && ll_opp_slot >= 0) {
+        int sample_tot = static_cast<int>(sample_opp_counts[0]) +
+                         static_cast<int>(sample_opp_counts[1]) +
+                         static_cast<int>(sample_opp_counts[2]);
+        for (int r = 0; r < NUM_RANKS; ++r) {
+            const float u_r = static_cast<float>(unseen[r]);
+            const float k_r = static_cast<float>(known_ll[r]);
+            if (k_r > 0.0f && sample_unseen[r] > 0) {
+                float y_rem[3];
+                float denom = 0.0f;
+                for (int j = 0; j < 3; ++j) {
+                    float q_raw = std::max(0.0f, ownership_probs_15x3[r * 3 + j]);
+                    float exp_j = u_r * q_raw;
+                    if (j == ll_opp_slot) {
+                        exp_j -= k_r;
+                    }
+                    y_rem[j] = std::max(0.0f, exp_j);
+                    denom += y_rem[j];
+                }
+                if (denom > 1e-6f) {
+                    const float inv_d = 1.0f / denom;
+                    for (int j = 0; j < 3; ++j) {
+                        adjusted_probs[r * 3 + j] = y_rem[j] * inv_d;
+                    }
+                } else {
+                    for (int j = 0; j < 3; ++j) {
+                        adjusted_probs[r * 3 + j] = (sample_tot > 0)
+                            ? static_cast<float>(sample_opp_counts[j]) / static_cast<float>(sample_tot)
+                            : (1.0f / 3.0f);
+                    }
+                }
+            } else {
+                for (int j = 0; j < 3; ++j) {
+                    adjusted_probs[r * 3 + j] = ownership_probs_15x3[r * 3 + j];
+                }
+            }
+        }
+        effective_probs = adjusted_probs.data();
+    }
+
     auto worlds = sample_belief_worlds(
-        sample_unseen, sample_opp_counts, ownership_probs_15x3, num_worlds_per_action_, seed);
+        sample_unseen, sample_opp_counts, effective_probs, num_worlds_per_action_, seed);
     if (ll_opp_slot >= 0) {
         for (auto& w_hands : worlds) {
             for (int r = 0; r < NUM_RANKS; ++r) {

@@ -311,3 +311,53 @@ def test_search_reuses_actor_aux_belief_head():
     chosen = bot.select_actions(obs, np.arange(4, dtype=np.int64))
     assert chosen.shape == (4,)
     assert "avg_search=" in bot.stats_summary()
+
+
+def test_rollout_batch_bottom_card_no_double_counting():
+    """Verify RolloutBatch converts total ownership_probs into residual probs after locking known_ll.
+
+    Example: 1 BJ is in bottom_cards (still unplayed by LL), U_BJ=2, k_BJ=1, all 3 opponents have equal
+    remaining hand sizes. True total expectation for LL is 1 + 1/3 = 4/3 -> q_LL = 2/3, q_P1 = q_P2 = 1/6.
+    After locking k_BJ=1 to LL, the remaining 1 BJ must be assigned to LL with ~33.3% prob (NOT 66.7%).
+    """
+    st = GameState()
+    # Equal non-bottom remaining counts (6 each) + 1 locked BJ on LL (total 7 for LL, 6 each for P2/P3)
+    # Acting player is P1 (peasant), LL is P0 (rel=3 -> opp_slot=2), P2 (slot 0), P3 (slot 1).
+    # Unseen cards: 2 BJs (1 locked to LL + 1 free), plus 18 non-BJ cards -> total 19 unseen = 7+6+6.
+    # Actually let's use simple valid hands: P1 has 6 cards; P0(LL)=7 cards (incl 1 BJ), P2=6, P3=6 -> 19 unseen.
+    # Bottom cards has 1 BJ (rank 14). P0 has not played BJ yet -> known_ll[14]=1, sample_opp_counts=[6,6,6]!
+    hands = [[0] * 15 for _ in range(4)]
+    hands[0][14] = 1; hands[0][3] = 6        # LL: 7 cards (1 BJ + 6x6)
+    hands[1][4] = 6                          # P1 (acting peasant): 6 cards (no BJ)
+    hands[2][14] = 1; hands[2][5] = 5        # P2: 6 cards (1 BJ + 5x8)
+    hands[3][6] = 6                          # P3: 6 cards
+    bottom = [0] * 15
+    bottom[14] = 1                           # 1 BJ in bottom_cards
+    st.setup_custom_playing(hands, bottom, landlord=0, current_player=1, bid_val=1)
+    assert st.check_card_conservation()
+    # Confirm bottom BJ is still locked to LL (played_cards[0][14] == 0)
+    assert st.played_cards[0][14] == 0
+
+    # Total marginal posterior for U_14=2, k_14=1, equal sample_opp_counts=[6,6,6]:
+    # LL is rel=(0-1+4)%4=3 -> slot 2!
+    probs = np.full((15, 3), 1.0 / 3.0, dtype=np.float32)
+    probs[14] = [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0]
+
+    acts = st.legal_actions()
+    # Pick a simple single non-BJ move (rank 4) so BJ counts in opponents' hands are untouched
+    act0 = next(a for a in acts if (not a.logic.is_pass()) and a.total == 1)
+    W = 2000
+    batch = RolloutBatch(
+        root_state=st,
+        candidate_actions=[act0],
+        ownership_probs=probs,
+        num_worlds_per_action=W,
+        seed=12345,
+        history_window=16,
+        max_voluntary_wild=4,
+        num_threads=4,
+    )
+    ll_two_bj = sum(1 for w in range(W) if int(batch.state(w).hands[0][14]) == 2)
+    rate_two_bj = ll_two_bj / float(W)
+    # Without fix this was ~0.667; with residual conditional fix it must be ~0.333 (+/- 0.04)
+    assert 0.28 <= rate_two_bj <= 0.39, f"Expected ~0.333 double-BJ rate, got {rate_two_bj:.4f}"

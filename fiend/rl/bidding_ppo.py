@@ -28,7 +28,7 @@ from fiend.eval.bidding_eval import NeuralBidder
 from fiend.models.actor import SeatActor
 from fiend.models.bidder import BiddingNet
 from fiend.models.critic import OracleCritic
-from fiend.rl.buffer import SeatRolloutBuffer
+from fiend.rl.buffer import GlobalEpisodeGAETracker, SeatRolloutBuffer
 from fiend.rl.ppo import SEAT_NAMES
 from fiend.rl.ragged import segmented_log_softmax, segmented_sample
 
@@ -377,7 +377,7 @@ class JointBidPlayConfig:
     ent_coef_play: float = 0.003
     ent_coef_bid: float = 0.03
     ent_coef_bid_end: float = 0.005
-    gae_lambda: float = 0.95
+    gae_lambda: float = 0.97
     max_grad_norm: float = 1.0
 
     # Two-stage schedule: freeze Play Actors & Critic for first `freeze_play_updates` updates
@@ -460,6 +460,7 @@ class JointBidPlayTrainer:
             SeatRolloutBuffer(seat_id=k, num_envs=cfg.num_envs, history_window=cfg.history_window)
             for k in range(4)
         ]
+        self.play_gae_tracker = GlobalEpisodeGAETracker(num_envs=cfg.num_envs)
 
         self.update_count = 0
         self.bid_update_count = 0
@@ -535,6 +536,7 @@ class JointBidPlayTrainer:
 
         for b in self.play_buffers:
             b.reset()
+        self.play_gae_tracker.reset()
         self.bidder.eval()
         for a in self.actors:
             a.eval()
@@ -606,6 +608,8 @@ class JointBidPlayTrainer:
                         self.bid_buffer.record_oracle_turn1(env_i, p_ll, ll, bid_m)
 
                 rel_play = obs["relative_seats"][play_envs]
+                step_seat_ids = np.full(len(play_envs), -1, dtype=np.int32)
+                step_buf_idx = np.full(len(play_envs), -1, dtype=np.int32)
                 with amp_ctx:
                     for seat in range(4):
                         sm = rel_play == seat
@@ -636,7 +640,7 @@ class JointBidPlayTrainer:
                         seat_step_counts[seat] += len(s_envs)
                         if store_play_transitions:
                             c_lp_np = lp_all[c_glob].cpu().numpy()
-                            self.play_buffers[seat].add_batch(
+                            base_idx = self.play_buffers[seat].add_batch(
                                 obs=obs,
                                 env_indices=s_envs,
                                 chosen_local=c_loc_np,
@@ -644,6 +648,18 @@ class JointBidPlayTrainer:
                                 value_probs=p_hat_play[sm],
                                 is_selfplay=np.ones(len(s_envs), dtype=bool),
                             )
+                            step_seat_ids[sm] = seat
+                            step_buf_idx[sm] = base_idx + np.arange(len(s_envs), dtype=np.int32)
+                if store_play_transitions:
+                    bid_mults = np.maximum(1.0, np.rint(obs["state_feats"][play_envs, 800] * 3.0))
+                    self.play_gae_tracker.record_batch(
+                        env_indices=play_envs,
+                        rel_seats=rel_play,
+                        value_probs=p_hat_play,
+                        bid_multipliers=bid_mults,
+                        trainable_seat_ids=step_seat_ids,
+                        trainable_buf_indices=step_buf_idx,
+                    )
                 rollout_play_steps += len(play_envs)
 
             next_obs = self.vec_env.step(actions)
@@ -662,8 +678,7 @@ class JointBidPlayTrainer:
                 bid = int(next_obs["terminal_bids"][env_i])
                 self.bid_buffer.finish_episode(env_i, next_obs["rewards"][env_i])
                 if store_play_transitions:
-                    for seat in range(4):
-                        self.play_buffers[seat].finish_episode(env_i, wt, bid_multiplier=bid)
+                    self.play_gae_tracker.finish_episode(env_i, wt, bid_multiplier=bid)
                 ep_finished += 1
                 ep_mult_sum += bid
                 if wt == int(WinnerTeam.LANDLORD):
@@ -678,8 +693,9 @@ class JointBidPlayTrainer:
                 hl_t = torch.from_numpy(self.obs["history_lens"]).to(self.device, non_blocking=True)
                 boot_p = self.critic.predict_prob(o_t, h_t, hl_t).cpu().numpy()
             next_rel = self.obs["relative_seats"]
-            for seat in range(4):
-                self.play_buffers[seat].finalize(boot_p, next_rel, gae_lambda=self.cfg.gae_lambda)
+            self.play_gae_tracker.finalize_buffers(
+                self.play_buffers, boot_p, next_rel, gae_lambda=self.cfg.gae_lambda
+            )
 
         self.total_play_steps += rollout_play_steps
         self.total_bid_steps += rollout_bid_steps

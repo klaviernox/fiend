@@ -53,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ent-coef-end", type=float, default=0.003)
     p.add_argument("--decay-start-frac", type=float, default=0.35)
     p.add_argument("--no-schedule", action="store_true", help="Disable late-stage cosine LR/entropy annealing")
-    p.add_argument("--gae-lambda", type=float, default=0.95)
+    p.add_argument("--gae-lambda", type=float, default=0.97)
     p.add_argument("--prior-tau-start", type=float, default=1.0)
     p.add_argument("--prior-tau-end", type=float, default=0.0)
     p.add_argument("--prior-tau-anneal-steps", type=int, default=2_000_000)

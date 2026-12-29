@@ -284,3 +284,73 @@ def test_bug7_prewarm_bidding_smoke():
         bidder, critic, num_samples=64, mc_completions=2, epochs=2, history_window=16, seed=7, device="cpu", use_bf16=False
     )
     assert np.isfinite(m["prewarm/val_loss"])
+
+
+def test_global_step_team_aligned_gae_exact_identity():
+    """Verify GlobalEpisodeGAETracker matches exact analytical global TD(lambda) across seats & frozen turns."""
+    from fiend import WinnerTeam
+    from fiend.rl.buffer import GlobalEpisodeGAETracker
+
+    venv = VecEnv(1, seed=202, num_threads=1, mode=BiddingMode.RANDOM, history_window=16, include_oracle=True)
+    obs = venv.reset()
+    buffers = [SeatRolloutBuffer(seat_id=s, num_envs=1, history_window=16) for s in range(4)]
+    tracker = GlobalEpisodeGAETracker(num_envs=1)
+
+    # Synthetic global sequence of 4 steps:
+    # t=0: seat 0 (LL, trainable), p_ll=0.50 -> v_acting=0.50
+    # t=1: seat 1 (Peasant, trainable), p_ll=0.40 -> v_acting=0.60
+    # t=2: seat 2 (Peasant, FROZEN/untrainable -> seat_id=-1), p_ll=0.70 -> v_acting=0.30
+    # t=3: seat 1 (Peasant, trainable), p_ll=0.80 -> v_acting=0.20
+    # Terminal: Landlord wins (z_ll = 1.0), bid_multiplier = 3
+    lam = 0.8
+    seq = [
+        (0, 0.50, True),
+        (1, 0.60, True),
+        (2, 0.30, False),
+        (1, 0.20, True),
+    ]
+    for seat, v_act, is_tr in seq:
+        buf_idx = -1
+        tr_seat = -1
+        if is_tr:
+            buf_idx = buffers[seat].add_batch(
+                obs=obs,
+                env_indices=np.array([0], dtype=np.int64),
+                chosen_local=np.array([0], dtype=np.int32),
+                old_log_probs=np.array([-0.5], dtype=np.float32),
+                value_probs=np.array([v_act], dtype=np.float32),
+                is_selfplay=np.array([True], dtype=bool),
+            )
+            tr_seat = seat
+        tracker.record_batch(
+            env_indices=np.array([0], dtype=np.int64),
+            rel_seats=np.array([seat], dtype=np.int32),
+            value_probs=np.array([v_act], dtype=np.float32),
+            bid_multipliers=np.array([3.0], dtype=np.float32),
+            trainable_seat_ids=np.array([tr_seat], dtype=np.int32),
+            trainable_buf_indices=np.array([buf_idx], dtype=np.int32),
+        )
+
+    tracker.finish_episode(0, int(WinnerTeam.LANDLORD), bid_multiplier=3)
+    tracker.finalize_buffers(
+        buffers,
+        bootstrap_p_next=np.array([0.5], dtype=np.float32),
+        next_rel_seats=np.array([0], dtype=np.int32),
+        gae_lambda=lam,
+    )
+
+    # Analytical global TD(lambda) in LL win-prob space: p_ll = [0.50, 0.40, 0.70, 0.80], z_ll = 1.0
+    # deltas_ll: d3 = 1.0-0.8 = 0.2, d2 = 0.8-0.7 = 0.1, d1 = 0.7-0.4 = 0.3, d0 = 0.4-0.5 = -0.1
+    g3 = 0.2
+    g2 = 0.1 + lam * g3
+    g1 = 0.3 + lam * g2
+    g0 = -0.1 + lam * g1
+
+    assert np.isclose(buffers[0].advantages[0], +g0, atol=1e-5)
+    assert np.isclose(buffers[1].advantages[0], -g1, atol=1e-5)  # Intermediate frozen t=2 decayed by lam!
+    assert np.isclose(buffers[1].advantages[1], -g3, atol=1e-5)
+    assert len(buffers[2]) == 0
+    assert np.allclose(buffers[1].bid_weights, 3.0)
+    # Convexity check: all p_targets strictly in [0, 1]
+    for s in (0, 1):
+        assert np.all((buffers[s].p_targets >= 0.0) & (buffers[s].p_targets <= 1.0))

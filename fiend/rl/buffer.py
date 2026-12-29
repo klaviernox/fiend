@@ -98,10 +98,11 @@ class SeatRolloutBuffer:
         old_log_probs: np.ndarray,
         value_probs: np.ndarray,
         is_selfplay: np.ndarray,
-    ) -> None:
+    ) -> int:
         m = len(env_indices)
+        base_idx = self._count
         if m == 0:
-            return
+            return base_idx
 
         self._state_chunks.append(obs["state_feats"][env_indices].copy())
         self._oracle_chunks.append(obs["oracle_feats"][env_indices].copy())
@@ -119,7 +120,6 @@ class SeatRolloutBuffer:
         gcnts = obs["action_group_counts"]
         n_groups = obs["num_logic_groups"]
 
-        base_idx = self._count
         for j, env_i_np in enumerate(env_indices):
             env_i = int(env_i_np)
             a0 = int(offsets[env_i])
@@ -133,6 +133,7 @@ class SeatRolloutBuffer:
             self._open_episodes[env_i].append(base_idx + j)
 
         self._count += m
+        return base_idx
 
     def finish_episode(self, env_i: int, winner_team: int, bid_multiplier: int = 1) -> None:
         ep = self._open_episodes[env_i]
@@ -145,17 +146,10 @@ class SeatRolloutBuffer:
         self._completed_episodes.append((ep, z, float(bid_multiplier)))
         self._open_episodes[env_i] = []
 
-    def finalize(
-        self,
-        bootstrap_p_next: np.ndarray,
-        next_rel_seats: np.ndarray,
-        gae_lambda: float = 0.95,
-    ) -> None:
-        """Consolidate arrays and compute exact probability-space GAE(lambda) for all steps."""
+    def pack_arrays(self) -> None:
+        """Consolidate chunked numpy arrays and allocate GAE output buffers."""
         if self._count == 0:
-            self.finalized = True
             return
-
         self.state_feats = np.concatenate(self._state_chunks, axis=0)
         self.oracle_feats = np.concatenate(self._oracle_chunks, axis=0)
         self.history_raw = np.concatenate(self._hist_chunks, axis=0)
@@ -191,6 +185,19 @@ class SeatRolloutBuffer:
         self.advantages = np.zeros(self._count, dtype=np.float32)
         self.p_targets = np.zeros(self._count, dtype=np.float32)
         self.bid_weights = np.ones(self._count, dtype=np.float32)
+
+    def finalize(
+        self,
+        bootstrap_p_next: np.ndarray,
+        next_rel_seats: np.ndarray,
+        gae_lambda: float = 0.95,
+    ) -> None:
+        """Consolidate arrays and compute single-seat probability-space GAE(lambda) for all steps."""
+        if self._count == 0:
+            self.finalized = True
+            return
+
+        self.pack_arrays()
         visited = np.zeros(self._count, dtype=bool)
 
         def _fill_gae(indices: List[int], terminal_v: float, bid_w: float) -> None:
@@ -302,3 +309,102 @@ class SeatRolloutBuffer:
                 group_env_ids=torch.from_numpy(mb_group_env_ids).to(device, non_blocking=True),
                 num_logic_groups=torch.from_numpy(ngrp).to(device, non_blocking=True),
             )
+
+
+class GlobalEpisodeGAETracker:
+    """Computes global-decision-step team-aligned GAE(lambda) across all 4 seats.
+
+    Uses every already-computed OracleCritic valuation p_t across all 4 seats (including
+    frozen historical opponents on pool envs) so intermediate teammate/opponent transitions
+    decay smoothly by lambda^{k-t} instead of entering with full weight 1.0 across seat skips.
+    """
+
+    def __init__(self, num_envs: int) -> None:
+        self.num_envs = num_envs
+        self.reset()
+
+    def reset(self) -> None:
+        # Per env: list of (p_ll_t, trainable_seat_id_or_-1, buf_idx_or_-1, step_bid_w)
+        self._open_episodes: List[List[Tuple[float, int, int, float]]] = [
+            [] for _ in range(self.num_envs)
+        ]
+        self._completed_episodes: List[Tuple[List[Tuple[float, int, int, float]], float, float]] = []
+
+    def record_batch(
+        self,
+        env_indices: np.ndarray,
+        rel_seats: np.ndarray,
+        value_probs: np.ndarray,
+        bid_multipliers: np.ndarray,
+        trainable_seat_ids: np.ndarray,
+        trainable_buf_indices: np.ndarray,
+    ) -> None:
+        """Record one global playing decision step for all active playing `env_indices`."""
+        for k, env_i_np in enumerate(env_indices):
+            env_i = int(env_i_np)
+            v = float(value_probs[k])
+            p_ll = v if int(rel_seats[k]) == 0 else (1.0 - v)
+            self._open_episodes[env_i].append(
+                (p_ll, int(trainable_seat_ids[k]), int(trainable_buf_indices[k]), float(bid_multipliers[k]))
+            )
+
+    def finish_episode(self, env_i: int, winner_team: int, bid_multiplier: int = 1) -> None:
+        ep = self._open_episodes[env_i]
+        if not ep:
+            return
+        z_ll = 1.0 if winner_team == int(WinnerTeam.LANDLORD) else 0.0
+        self._completed_episodes.append((ep, z_ll, float(bid_multiplier)))
+        self._open_episodes[env_i] = []
+
+    def finalize_buffers(
+        self,
+        buffers: List[SeatRolloutBuffer],
+        bootstrap_p_next: np.ndarray,
+        next_rel_seats: np.ndarray,
+        gae_lambda: float = 0.97,
+    ) -> None:
+        """Pack all 4 SeatRolloutBuffers and scatter exact global-step team-aligned GAE(lambda)."""
+        visited: List[np.ndarray] = []
+        for buf in buffers:
+            buf.pack_arrays()
+            buf._open_episodes = [[] for _ in range(buf.num_envs)]
+            buf._completed_episodes.clear()
+            visited.append(np.zeros(len(buf), dtype=bool))
+
+        def _fill_global_gae(
+            steps: List[Tuple[float, int, int, float]],
+            terminal_p_ll: float,
+            bid_w: float,
+        ) -> None:
+            gae_ll = 0.0
+            next_p_ll = float(terminal_p_ll)
+            for p_ll, seat_id, buf_idx, _step_bw in reversed(steps):
+                delta_ll = next_p_ll - p_ll
+                gae_ll = delta_ll + gae_lambda * gae_ll
+                if seat_id >= 0 and buf_idx >= 0:
+                    adv = gae_ll if seat_id == 0 else -gae_ll
+                    v_t = p_ll if seat_id == 0 else (1.0 - p_ll)
+                    buf = buffers[seat_id]
+                    buf.advantages[buf_idx] = adv
+                    buf.p_targets[buf_idx] = min(1.0, max(0.0, v_t + adv))
+                    buf.bid_weights[buf_idx] = bid_w
+                    visited[seat_id][buf_idx] = True
+                next_p_ll = p_ll
+
+        for ep, z_ll, bid_w in self._completed_episodes:
+            _fill_global_gae(ep, z_ll, bid_w)
+        self._completed_episodes.clear()
+
+        for env_i in range(self.num_envs):
+            ep = self._open_episodes[env_i]
+            if not ep:
+                continue
+            v_next = float(bootstrap_p_next[env_i])
+            p_boot_ll = v_next if int(next_rel_seats[env_i]) == 0 else (1.0 - v_next)
+            trunc_bid_w = max(1.0, float(ep[-1][3]))
+            _fill_global_gae(ep, p_boot_ll, trunc_bid_w)
+            self._open_episodes[env_i] = []
+
+        for seat_id, buf in enumerate(buffers):
+            assert visited[seat_id].all(), f"Seat {seat_id}: some buffer steps missed global GAE computation"
+            buf.finalized = True

@@ -1,4 +1,4 @@
-from fiend.rl.buffer import RaggedMinibatch, SeatRolloutBuffer
+from fiend.rl.buffer import GlobalEpisodeGAETracker, RaggedMinibatch, SeatRolloutBuffer
 from fiend.rl.league import HistoricalOpponentPool, PoolSnapshot
 from fiend.rl.ppo import CTDEPPOTrainer, PPOConfig, SEAT_NAMES
 from fiend.rl.ragged import (
@@ -9,6 +9,7 @@ from fiend.rl.ragged import (
 
 __all__ = [
     "CTDEPPOTrainer",
+    "GlobalEpisodeGAETracker",
     "HistoricalOpponentPool",
     "PPOConfig",
     "PoolSnapshot",

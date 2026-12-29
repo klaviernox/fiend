@@ -15,7 +15,7 @@ from fiend.bots.policy_bot import NeuralPolicyBot, slice_ragged_obs_to_device
 from fiend.models.actor import SeatActor
 from fiend.models.bidder import BiddingNet, HeuristicBidder
 from fiend.models.critic import OracleCritic
-from fiend.rl.buffer import SeatRolloutBuffer
+from fiend.rl.buffer import GlobalEpisodeGAETracker, SeatRolloutBuffer
 from fiend.rl.league import HistoricalOpponentPool
 from fiend.rl.ragged import (
     normalized_logical_marginal_entropy,
@@ -58,7 +58,7 @@ class PPOConfig:
     ent_coef_end: Optional[float] = None
     schedule_total_updates: int = 0
     schedule_decay_start_frac: float = 0.35
-    gae_lambda: float = 0.95
+    gae_lambda: float = 0.97
     max_grad_norm: float = 1.0
 
     # Log-Multiplicity Prior annealing (tau: 1.0 -> 0.0)
@@ -174,6 +174,7 @@ class CTDEPPOTrainer:
             SeatRolloutBuffer(seat_id=k, num_envs=cfg.num_envs, history_window=cfg.history_window)
             for k in range(4)
         ]
+        self.gae_tracker = GlobalEpisodeGAETracker(num_envs=cfg.num_envs)
         self.pool = HistoricalOpponentPool(
             max_size=cfg.pool_max_size,
             checkpoint_dir=cfg.checkpoint_dir,
@@ -282,6 +283,7 @@ class CTDEPPOTrainer:
 
         for buf in self.buffers:
             buf.reset()
+        self.gae_tracker.reset()
         for a in self.actors:
             a.eval()
         self.critic.eval()
@@ -421,10 +423,12 @@ class CTDEPPOTrainer:
             offsets_all = obs["offsets"]
             raw_acts_all = obs["raw_actions"]
             hlens_all = obs["history_lens"]
+            step_seat_ids = np.full(B, -1, dtype=np.int32)
+            step_buf_idx = np.full(B, -1, dtype=np.int32)
             for seat, tr_envs, w2_local_idx in seat_tr_records:
                 c_loc_np = chosen_all[tr_envs]
                 c_lp_np = logp_all[tr_envs]
-                self.buffers[seat].add_batch(
+                base_idx = self.buffers[seat].add_batch(
                     obs=obs,
                     env_indices=tr_envs,
                     chosen_local=c_loc_np,
@@ -432,6 +436,8 @@ class CTDEPPOTrainer:
                     value_probs=p_hat_all[tr_envs],
                     is_selfplay=is_selfplay_env[tr_envs],
                 )
+                step_seat_ids[tr_envs] = seat
+                step_buf_idx[tr_envs] = base_idx + np.arange(len(tr_envs), dtype=np.int32)
                 if len(w2_local_idx) > 0:
                     w2_free_count += len(w2_local_idx)
                     for loc_j in w2_local_idx:
@@ -444,19 +450,31 @@ class CTDEPPOTrainer:
                             if (int(act_row[13]) + int(act_row[14])) > 0:
                                 open_w2_wild_used += 1
 
+            # Record EVERY active playing env (both trainable and frozen opponents) into global GAE chain
+            play_envs_all = np.flatnonzero(is_playing)
+            if len(play_envs_all) > 0:
+                bid_mults = np.maximum(1.0, np.rint(obs["state_feats"][play_envs_all, 800] * 3.0))
+                self.gae_tracker.record_batch(
+                    env_indices=play_envs_all,
+                    rel_seats=rel_seats[play_envs_all],
+                    value_probs=p_hat_all[play_envs_all],
+                    bid_multipliers=bid_mults,
+                    trainable_seat_ids=step_seat_ids[play_envs_all],
+                    trainable_buf_indices=step_buf_idx[play_envs_all],
+                )
+
             # 3. Step C++ VecEnv
             next_obs = self.vec_env.step(chosen_all)
             rollout_dec_steps += int(is_playing.sum())
             rollout_forced_steps += int(next_obs["forced_steps"].sum())
 
-            # 4. Finalize any completed episodes across all 4 seat buffers & switch modes on episode boundary
+            # 4. Finalize any completed episodes in global GAE tracker & switch modes on episode boundary
             done_envs = np.flatnonzero(next_obs["dones"] != 0)
             for env_i_np in done_envs:
                 env_i = int(env_i_np)
                 wt = int(next_obs["terminal_winner_teams"][env_i])
                 bid = int(next_obs["terminal_bids"][env_i])
-                for seat in range(4):
-                    self.buffers[seat].finish_episode(env_i, wt, bid_multiplier=bid)
+                self.gae_tracker.finish_episode(env_i, wt, bid_multiplier=bid)
                 if self.env_match_mode[env_i] == 0:
                     ep_finished += 1
                     if wt == int(WinnerTeam.LANDLORD):
@@ -479,8 +497,9 @@ class CTDEPPOTrainer:
             boot_p_next = self.critic.predict_prob(oracle_t, hist_t, hlen_t).cpu().numpy()
 
         next_rel_seats = self.obs["relative_seats"]
-        for seat in range(4):
-            self.buffers[seat].finalize(boot_p_next, next_rel_seats, gae_lambda=self.cfg.gae_lambda)
+        self.gae_tracker.finalize_buffers(
+            self.buffers, boot_p_next, next_rel_seats, gae_lambda=self.cfg.gae_lambda
+        )
 
         rollout_sec = time.perf_counter() - t0
         self.total_decision_steps += rollout_dec_steps
