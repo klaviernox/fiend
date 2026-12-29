@@ -288,13 +288,28 @@ bool GameState::step_play(const Action& action, bool validate) {
     history.push_back(HistoryEntry{p, action});
 
     if (action.logic.is_pass()) {
-        if (!last_move.is_pass()) {
+        if (!last_move.is_pass() && landlord >= 0 && last_player >= 0) {
+            // Only record negative pass info against opposing team (ignore peasant teammate tactical passes)
+            // and only when the passing player actually holds enough cards to match the move size.
+            const bool is_enemy = (p == landlord) != (last_player == landlord);
             const int mt = static_cast<int>(last_move.type);
-            if (mt >= 1 && mt <= NUM_PASS_CATS) {
+            if (is_enemy && mt >= 1 && mt <= NUM_PASS_CATS &&
+                total_cards(hands[p]) >= move_card_count(last_move)) {
                 const int cat = mt - 1;
-                const uint8_t strength = (last_move.type == MoveType::BOMB)
-                    ? last_move.length
-                    : last_move.rank;
+                int eff_strength = 0;
+                if (last_move.type == MoveType::BOMB) {
+                    eff_strength = static_cast<int>(last_move.length);
+                } else if (last_move.type == MoveType::PAIR_STRAIGHT) {
+                    const int excess = std::max(0, static_cast<int>(last_move.length) - 3);
+                    eff_strength = std::min(14, static_cast<int>(last_move.rank) + 4 * excess);
+                } else if (last_move.type == MoveType::TRIPLE_STRAIGHT ||
+                           last_move.type == MoveType::BUTTERFLY) {
+                    const int excess = std::max(0, static_cast<int>(last_move.length) - 2);
+                    eff_strength = std::min(14, static_cast<int>(last_move.rank) + 6 * excess);
+                } else {
+                    eff_strength = static_cast<int>(last_move.rank);
+                }
+                const uint8_t strength = static_cast<uint8_t>(eff_strength);
                 if (strength < passed_min_strength[p][cat]) {
                     passed_min_strength[p][cat] = strength;
                 }

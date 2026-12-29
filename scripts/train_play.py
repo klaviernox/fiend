@@ -159,6 +159,10 @@ def main() -> None:
             f"active_tau={trainer.active_prior_tau:.3f}, pool_loaded={len(trainer.pool)}",
             flush=True,
         )
+    elif args.preseed_pool:
+        preseed_list = [p.strip() for p in args.preseed_pool.split(",") if p.strip()]
+        seeded = sum(1 for p in preseed_list if trainer.pool.add_from_checkpoint_path(p))
+        print(f"[PreseedPool] Seeded {seeded} permanent anchor(s) into HistoricalOpponentPool", flush=True)
 
     actor_params = sum(p.numel() for p in trainer.actors[0].parameters())
     critic_params = sum(p.numel() for p in trainer.critic.parameters())

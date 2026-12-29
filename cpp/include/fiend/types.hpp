@@ -55,6 +55,21 @@ struct Move {
     constexpr bool operator!=(const Move& o) const noexcept { return !(*this == o); }
 };
 
+inline constexpr int move_card_count(const Move& m) noexcept {
+    switch (m.type) {
+        case MoveType::SINGLE: return 1;
+        case MoveType::PAIR: return 2;
+        case MoveType::TRIPLE: return 3;
+        case MoveType::TRIPLE_PAIR: return 5;
+        case MoveType::PAIR_STRAIGHT: return 2 * static_cast<int>(m.length);
+        case MoveType::TRIPLE_STRAIGHT: return 3 * static_cast<int>(m.length);
+        case MoveType::BUTTERFLY: return 5 * static_cast<int>(m.length);
+        case MoveType::BOMB: return static_cast<int>(m.length);
+        case MoveType::JOKER_BOMB: return 4;
+        default: return 0;
+    }
+}
+
 struct alignas(4) Action {
     CardCount phys{};    // 15 bytes: physical cards consumed
     uint8_t total = 0;   // cached total physical card count

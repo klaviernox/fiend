@@ -327,3 +327,71 @@ def test_seat_actor_aux_belief_warmstart_and_batched_compat():
         assert bundle.actors[0].use_aux_belief is True
         ba = Batched4SeatActor(bundle.actors).to(device).eval()
         assert ba.state_dim == STATE_FEAT_DIM
+
+
+def test_bug6_pass_negative_info_enemy_card_count_and_varlen():
+    from fiend import Action, Move
+
+    # 1. Peasant passing on a teammate peasant's SINGLE must NOT record negative info
+    st = GameState()
+    hands = [[0] * 15 for _ in range(4)]
+    hands[0][0] = 2  # LL (seat 0): 3, 3
+    hands[1][1] = 2  # Peasant 1: 4, 4
+    hands[2][2] = 2  # Peasant 2: 5, 5
+    hands[3][3] = 2  # Peasant 3: 6, 6
+    bottom = [0] * 15
+    st.setup_custom_playing(hands, bottom, landlord=0, current_player=1)
+
+    # Peasant 1 leads SINGLE 4 (rank=1)
+    p1_single = next(a for a in st.legal_actions() if a.logic.type == MoveType.SINGLE)
+    assert st.step_play(p1_single, validate=True)
+    # Peasant 2 (teammate!) passes
+    p2_pass = st.legal_actions()[0]
+    assert p2_pass.logic.is_pass()
+    assert st.step_play(p2_pass, validate=True)
+    # Check Peasant 2's SINGLE negative info from current player (seat 3)'s perspective: must remain 0
+    sf = encode_state_feature(st)
+    rel_p2 = (2 - 3 + 4) % 4  # 3
+    assert sf[822 + rel_p2 * 16 + 0] == 0.0
+    assert sf[822 + rel_p2 * 16 + 1] == 0.0
+
+    # 2. Variable-length PAIR_STRAIGHT: passing on 6-pair straight (12 cards, rank=0)
+    #    - Peasant 1 has only 8 cards (< 12) -> must NOT record negative info
+    #    - Peasant 2 has 14 cards (>= 12) -> records length-penalized eff_strength = min(14, 0 + 4*(6-3)) = 12
+    st2 = GameState()
+    h2 = [[0] * 15 for _ in range(4)]
+    # LL holds AA2233445566 (rank indices 11,12,0,1,2,3 -> 2 each = 12 cards) + one extra 7 (rank 4)
+    for r in (11, 12, 0, 1, 2, 3):
+        h2[0][r] = 2
+    h2[0][4] = 1
+    # Peasant 1 holds only 8 cards (< 12)
+    h2[1][5] = 4
+    h2[1][6] = 4
+    # Peasant 2 holds 14 cards (>= 12)
+    h2[2][7] = 6
+    h2[2][8] = 4
+    h2[2][9] = 4
+    # Peasant 3 holds 4 cards
+    h2[3][10] = 4
+    st2.setup_custom_playing(h2, [0] * 15, landlord=0, current_player=0)
+
+    ps6 = next(
+        a for a in st2.legal_actions()
+        if a.logic.type == MoveType.PAIR_STRAIGHT and a.logic.length == 6 and a.logic.rank == 0
+    )
+    assert st2.step_play(ps6, validate=True)
+    # Peasant 1 (8 cards < 12) passes
+    assert st2.step_play(st2.legal_actions()[0], validate=True)
+    # Peasant 2 (14 cards >= 12) passes
+    assert st2.step_play(st2.legal_actions()[0], validate=True)
+
+    # Inspect from Peasant 3 (seat 3) perspective; PAIR_STRAIGHT is MoveType=5 -> cat=4
+    sf2 = encode_state_feature(st2)
+    rel_p1 = (1 - 3 + 4) % 4  # 2
+    rel_p2 = (2 - 3 + 4) % 4  # 3
+    # Peasant 1 had < 12 cards -> untouched (0.0)
+    assert sf2[822 + rel_p1 * 16 + 4 * 2 + 0] == 0.0
+    assert sf2[822 + rel_p1 * 16 + 4 * 2 + 1] == 0.0
+    # Peasant 2 had >= 12 cards -> eff_strength = min(14, 0 + 4*(6-3)) = 12 -> weakness = (15 - 12) / 15 = 0.2
+    assert np.isclose(sf2[822 + rel_p2 * 16 + 4 * 2 + 0], (15.0 - 12.0) / 15.0, atol=1e-5)
+    assert np.isclose(sf2[822 + rel_p2 * 16 + 4 * 2 + 1], 1.0 / 8.0, atol=1e-5)
