@@ -641,6 +641,45 @@ class SnapshotReconciler:
             return None
         return diff
 
+    @staticmethod
+    def _table_matches_physical_delta(table_cards: Sequence[int], phys_delta: Sequence[int]) -> bool:
+        """Check if displayed `table_cards` is consistent with consumed `phys_delta`.
+
+        In web clients (e.g., Ningbo Game Center H5), played wildcards (SJ/BJ) are displayed on
+        the table as their logical substituted natural rank (e.g., `7 7 7 + SJ` displays as `7 7 7 7`
+        with a teal JOK mark, and `9 9 9 9 + SJ` displays as `9 9 9 9 9`).
+        This returns True iff:
+          - total card counts match,
+          - every natural rank in `phys_delta` is present in `table_cards` (`table[r] >= phys[r]`),
+          - table jokers do not exceed physical jokers (`table[13..14] <= phys[13..14]`),
+          - excess natural cards on table equal exact substituted wildcards consumed.
+        """
+        if list(table_cards) == list(phys_delta):
+            return True
+        if sum(table_cards) != sum(phys_delta):
+            return False
+        if table_cards[13] > phys_delta[13] or table_cards[14] > phys_delta[14]:
+            return False
+        nat_excess = 0
+        for r in range(13):
+            if table_cards[r] < phys_delta[r]:
+                return False
+            nat_excess += int(table_cards[r]) - int(phys_delta[r])
+        joker_sub = (int(phys_delta[13]) - int(table_cards[13])) + (int(phys_delta[14]) - int(table_cards[14]))
+        return nat_excess == joker_sub
+
+    @staticmethod
+    def _move_hint_from_logical_table(table_cards: Sequence[int], last_move: Move) -> Optional[Dict[str, Any]]:
+        """Derive logical MoveType/rank/length hint when wildcards are shown as their substituted ranks."""
+        act = resolve_observed_action(table_cards, last_move)
+        if act is None or act.logic.is_pass():
+            return None
+        return {
+            "type": int(act.logic.type),
+            "rank": int(act.logic.rank),
+            "length": int(act.logic.length),
+        }
+
     def sync_frame(self, frame: Dict[str, Any]) -> Dict[str, Any]:
         """Reconcile a single polled screenshot frame into incremental session events."""
         phase = str(frame.get("phase", "waiting")).lower().strip()
@@ -749,8 +788,22 @@ class SnapshotReconciler:
 
         # ---- PLAYING PHASE ----
         if phase == "playing":
-            # Auto-enter PLAYING when landlord is detected
-            if self.session.phase != "playing":
+            # Auto-enter PLAYING when landlord is detected, OR auto-recover if a brand-new game started
+            # directly in playing without passing through waiting/bidding!
+            frame_ll = frame.get("landlord")
+            frame_ll_int = int(frame_ll) if (frame_ll is not None and int(frame_ll) >= 0) else -1
+            is_fresh_deal_in_playing = (
+                self.session.phase == "playing"
+                and cur_hand is not None
+                and frame_ll_int >= 0
+                and sum(cur_hand) == (33 if frame_ll_int == my_seat else 25)
+                and (
+                    self.session.done
+                    or frame_ll_int != self.session.landlord
+                    or sum(cur_hand) > sum(self.session.my_hand) + 4
+                )
+            )
+            if self.session.phase != "playing" or is_fresh_deal_in_playing:
                 ll = frame.get("landlord")
                 if ll is None or int(ll) < 0:
                     return {
@@ -828,6 +881,16 @@ class SnapshotReconciler:
                         break
             if cur_hand is not None and sum(cur_hand) == 0:
                 terminal_seat = my_seat
+            # Also detect opponent going out on their turn when clock disappears (active_seat is None)
+            # and unseen_counter dropped by their exact remaining card count!
+            if (
+                terminal_seat is None
+                and active_seat is None
+                and self.session.current_player != my_seat
+                and unseen_delta_tot > 0
+                and unseen_delta_tot == self.session.rem_counts[self.session.current_player]
+            ):
+                terminal_seat = self.session.current_player
 
             # Determine ordered list of seats that have acted since `session.current_player`
             cp = self.session.current_player
@@ -841,15 +904,35 @@ class SnapshotReconciler:
                     stepped_seats = [(cp + k) % 4 for k in range(dist)]
                 else:
                     # Same active_seat: detect 4-seat full wrap-around (leader played, 3 others passed,
-                    # clock returned to same leader with timer reset or cards changed!)
+                    # clock returned to same leader!).
+                    # IMPORTANT: do NOT trigger wrap-around solely from `cards_changed` when the clock
+                    # simply lagged 100-200ms behind the card counter / hand update! Require EITHER
+                    # an explicit timer_reset (countdown jumped back up) OR all 3 other seats showing PASS.
                     timer_reset = (
                         timer_val is not None
                         and self.prev_timer_val is not None
                         and timer_val > self.prev_timer_val + 2
                     )
+                    other_three_pass = all(
+                        is_pass_spec(seat_table[(cp + k) % 4])
+                        for k in (1, 2, 3)
+                        if (cp + k) % 4 < len(seat_table)
+                    )
                     cards_changed = (my_delta_tot > 0) or (unseen_delta_tot > 0)
-                    if cards_changed or (timer_reset and not self.session.last_move.is_pass()):
+                    # A 4-seat wrap-around returning to `cp` ALWAYS requires cards to have been played
+                    # (`cards_changed == True`); checking `cards_changed` prevents a spurious clock OCR jump
+                    # (e.g. T=9 misread as 0 -> T=8) from ever triggering a false wrap-around!
+                    if cards_changed and (timer_reset or other_three_pass):
                         stepped_seats = [(cp + k) % 4 for k in range(4)]
+                    elif cards_changed:
+                        return {
+                            "status": "pending",
+                            "reason": "Cards updated before active clock advanced; waiting for turn handoff",
+                            "events": [],
+                            "warnings": warnings,
+                            "should_recommend": False,
+                            "state": self.session.summary_dict(),
+                        }
 
             # Transactionally apply all stepped_seats (rollback atomically on ANY error!)
             if stepped_seats:
@@ -873,6 +956,7 @@ class SnapshotReconciler:
                             opp_table_cards[q] = parse_cards(raw_q)
 
                     # Cross-check / recover opponent plays via top-left `unseen_counter` delta!
+                    opp_logical_table: Dict[int, List[int]] = {}
                     if unseen_delta is not None:
                         nonpass_opps = [q for q in opp_stepped if not opp_table_pass[q]]
                         explicit_opps = [q for q in opp_stepped if opp_table_cards[q] is not None]
@@ -887,10 +971,21 @@ class SnapshotReconciler:
                             # Exactly one non-pass opponent in window: unseen_delta IS their exact physical play!
                             sole_q = nonpass_opps[0]
                             if opp_table_cards[sole_q] is not None and opp_table_cards[sole_q] != unseen_delta:
-                                raise ValueError(
-                                    f"P{sole_q} table cards ({format_hand(opp_table_cards[sole_q])}) "
-                                    f"disagree with unseen_counter delta ({format_hand(unseen_delta)})"
-                                )
+                                # Case 1: Wildcard substitution display (e.g., 7x3 + SJ shown as 7x4 on table!)
+                                if self._table_matches_physical_delta(opp_table_cards[sole_q], unseen_delta):
+                                    opp_logical_table[sole_q] = list(opp_table_cards[sole_q])
+                                else:
+                                    # Case 2: Partial occlusion / 2-row wrap (table is strict subset of unseen_delta)
+                                    is_subset = all(opp_table_cards[sole_q][r] <= unseen_delta[r] for r in range(15))
+                                    if not is_subset:
+                                        raise ValueError(
+                                            f"P{sole_q} table cards ({format_hand(opp_table_cards[sole_q])}) "
+                                            f"disagree with unseen_counter delta ({format_hand(unseen_delta)})"
+                                        )
+                                    warnings.append(
+                                        f"P{sole_q} partial table ({format_hand(opp_table_cards[sole_q])}) "
+                                        f"recovered via unseen_counter ({format_hand(unseen_delta)})"
+                                    )
                             opp_table_cards[sole_q] = list(unseen_delta)
                         elif len(explicit_opps) > 0:
                             # Multiple opponents: verify sum of explicit table cards matches unseen_delta!
@@ -899,11 +994,50 @@ class SnapshotReconciler:
                                 for r in range(15):
                                     sum_exp[r] += opp_table_cards[q][r]  # type: ignore[index]
                             missing_opps = [q for q in nonpass_opps if opp_table_cards[q] is None]
-                            if len(missing_opps) == 0 and sum_exp != unseen_delta:
-                                raise ValueError(
-                                    f"Sum of opponent table cards ({format_hand(sum_exp)}) "
-                                    f"disagrees with unseen_counter delta ({format_hand(unseen_delta)})"
-                                )
+                            if len(missing_opps) == 0:
+                                if sum_exp != unseen_delta:
+                                    if not self._table_matches_physical_delta(sum_exp, unseen_delta):
+                                        raise ValueError(
+                                            f"Sum of opponent table cards ({format_hand(sum_exp)}) "
+                                            f"disagrees with unseen_counter delta ({format_hand(unseen_delta)})"
+                                        )
+                                    # Reconcile substituted wildcards back to the exact physical opponent ledger:
+                                    # only commit when every excess natural rank maps uniquely to one opponent,
+                                    # and joker types (SJ vs BJ) can be assigned unambiguously.
+                                    sj_sub = int(unseen_delta[13]) - int(sum_exp[13])
+                                    bj_sub = int(unseen_delta[14]) - int(sum_exp[14])
+                                    per_opp_excess: Dict[int, Dict[int, int]] = {}
+                                    for r in range(13):
+                                        ex = int(sum_exp[r]) - int(unseen_delta[r])
+                                        if ex <= 0:
+                                            continue
+                                        holders = [q for q in explicit_opps if opp_table_cards[q][r] > 0]  # type: ignore[index]
+                                        if len(holders) != 1 or opp_table_cards[holders[0]][r] < ex:  # type: ignore[index]
+                                            raise ValueError(
+                                                "Ambiguous multi-opponent wildcard substitution across seats"
+                                            )
+                                        per_opp_excess.setdefault(holders[0], {})[r] = ex
+                                    wild_opps = list(per_opp_excess.keys())
+                                    if len(wild_opps) == 0 or (len(wild_opps) > 1 and sj_sub > 0 and bj_sub > 0):
+                                        raise ValueError(
+                                            "Ambiguous multi-opponent wildcard joker assignment across seats"
+                                        )
+                                    rem_sj, rem_bj = sj_sub, bj_sub
+                                    for wq in wild_opps:
+                                        orig_logical = list(opp_table_cards[wq])  # type: ignore[arg-type]
+                                        phys_q = list(orig_logical)
+                                        need_jokers = 0
+                                        for r, ex in per_opp_excess[wq].items():
+                                            phys_q[r] -= ex
+                                            need_jokers += ex
+                                        take_sj = min(rem_sj, need_jokers)
+                                        phys_q[13] += take_sj
+                                        rem_sj -= take_sj
+                                        take_bj = min(rem_bj, need_jokers - take_sj)
+                                        phys_q[14] += take_bj
+                                        rem_bj -= take_bj
+                                        opp_logical_table[wq] = orig_logical
+                                        opp_table_cards[wq] = phys_q
                             elif len(missing_opps) == 1:
                                 rem_d = self._vec_diff(unseen_delta, sum_exp)
                                 if rem_d is None:
@@ -923,13 +1057,16 @@ class SnapshotReconciler:
                                 if my_delta_tot == 0:
                                     act = self.session.apply_play(q, is_pass=True)
                                 else:
+                                    me_hint = None
                                     if raw_me is not None and not is_pass_spec(raw_me):
                                         t_me = parse_cards(raw_me)
-                                        if t_me != my_delta:
+                                        if not self._table_matches_physical_delta(t_me, my_delta):
                                             raise ValueError(
                                                 f"My table cards ({format_hand(t_me)}) disagree with hand delta ({format_hand(my_delta)})"
                                             )
-                                    act = self.session.apply_play(q, cards=my_delta)
+                                        if t_me != my_delta:
+                                            me_hint = self._move_hint_from_logical_table(t_me, self.session.last_move)
+                                    act = self.session.apply_play(q, cards=my_delta, move_hint=me_hint)
                             elif is_pass_spec(raw_me) or raw_me is None:
                                 act = self.session.apply_play(q, is_pass=True)
                             else:
@@ -938,7 +1075,14 @@ class SnapshotReconciler:
                             if opp_table_pass[q] or opp_table_cards[q] is None:
                                 act = self.session.apply_play(q, is_pass=True)
                             else:
-                                act = self.session.apply_play(q, cards=opp_table_cards[q])
+                                opp_hint = (
+                                    self._move_hint_from_logical_table(opp_logical_table[q], self.session.last_move)
+                                    if q in opp_logical_table
+                                    else None
+                                )
+                                act = self.session.apply_play(
+                                    q, cards=opp_table_cards[q], move_hint=opp_hint
+                                )
                         events_applied.append(
                             f"play(P{q}:{'PASS' if act.logic.is_pass() else format_move(act.logic)})"
                         )
@@ -954,15 +1098,10 @@ class SnapshotReconciler:
                         "state": self.session.summary_dict(),
                     }
 
-                # Commit frame cache only after atomic success
-                if cur_hand is not None:
-                    self.prev_my_hand = list(cur_hand)
-                else:
-                    self.prev_my_hand = list(self.session.my_hand)
-                if cur_unseen is not None:
-                    self.prev_unseen = list(cur_unseen)
-                else:
-                    self.prev_unseen = self.session.unseen_cards()
+                # Commit frame cache from authoritative conservation-valid session state so a transient
+                # hand occlusion on an opponent's turn can NEVER poison `prev_my_hand` or `prev_unseen`!
+                self.prev_my_hand = list(self.session.my_hand)
+                self.prev_unseen = self.session.unseen_cards()
 
             # Optional self-check against visible <=10 rem_counts badges & unseen_counter
             if rem_opt and len(rem_opt) == 4:

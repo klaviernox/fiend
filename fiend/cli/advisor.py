@@ -194,6 +194,16 @@ def create_advisor_http_server(
             elif self.path == "/state":
                 with server_state.lock:
                     self._send_json(200, {"status": "ok", "state": server_state.reconciler.session.summary_dict()})
+            elif self.path == "/replay":
+                with server_state.lock:
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "replay": server_state.reconciler.session.export_replay(),
+                            "state": server_state.reconciler.session.summary_dict(),
+                        },
+                    )
             else:
                 self._send_json(404, {"status": "error", "error": f"Not found: {self.path}"})
 
@@ -246,7 +256,7 @@ def main() -> None:
         f"=== FIEND Live Advisor Server Ready ===\n"
         f"  URL:    http://{args.host}:{args.port}\n"
         f"  Model:  {args.ckpt} ({engine.device}, Search={'ON' if engine.use_search else 'OFF'}, Risk={args.risk_mode})\n"
-        f"  Routes: GET /health, GET /state, POST /sync_frame, /new_game, /bid, /set_landlord, /play, /recommend, /undo, /reset\n"
+        f"  Routes: GET /health, GET /state, GET /replay, POST /sync_frame, /new_game, /bid, /set_landlord, /play, /recommend, /undo, /reset\n"
         f"  Press Ctrl+C to stop.",
         flush=True,
     )

@@ -1,0 +1,1352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FIEND Arena · 四人两副牌宁波斗地主观战台</title>
+<style>
+  :root {
+    --bg-deep: #0b1628;
+    --felt-center: #2b5582;
+    --felt-mid: #1d3c61;
+    --felt-edge: #112540;
+    --panel-bg: rgba(11, 22, 40, 0.88);
+    --panel-border: rgba(148, 184, 224, 0.2);
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
+    --accent: #38bdf8;
+    --gold: #fbbf24;
+    --gold-deep: #d97706;
+    --red: #dc2626;
+    --ink-black: #111827;
+    --green: #34d399;
+    --card-bg: #f8fafc;
+    --card-border: #cbd5e1;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg-deep);
+    color: var(--text-main);
+    user-select: none;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  /* ===== Top HUD Bar ===== */
+  .topbar {
+    height: 58px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 14px;
+    background: rgba(9, 17, 32, 0.96);
+    border-bottom: 1px solid var(--panel-border);
+    z-index: 20;
+  }
+
+  .top-left, .top-center, .top-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 800;
+    font-size: 15px;
+    letter-spacing: 0.4px;
+    color: #e2e8f0;
+  }
+  .brand-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+  }
+  .brand-dot.off { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+
+  .pill {
+    font-size: 12px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(30, 58, 95, 0.65);
+    border: 1px solid rgba(148, 184, 224, 0.22);
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+  .pill.gold {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(251, 191, 36, 0.45);
+    color: #fde68a;
+    font-weight: 700;
+  }
+
+  /* Bottom cards mini strip */
+  .bottom-strip-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 8px;
+    background: rgba(15, 29, 52, 0.9);
+    border: 1px solid var(--panel-border);
+  }
+  .strip-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    writing-mode: vertical-rl;
+    letter-spacing: 1px;
+    line-height: 1;
+  }
+  .bottom-mini-cards {
+    display: flex;
+    gap: 3px;
+    align-items: center;
+  }
+  .mini-card {
+    width: 26px;
+    height: 38px;
+    border-radius: 4px;
+    background: var(--card-bg);
+    border: 1px solid #94a3b8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+    font-weight: 800;
+    font-size: 12px;
+    color: var(--ink-black);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+    transition: opacity 0.2s, filter 0.2s;
+  }
+  .mini-card.red { color: var(--red); }
+  .mini-card.joker-sj { color: #0f766e; font-size: 10px; }
+  .mini-card.joker-bj { color: var(--red); font-size: 10px; }
+  .mini-card.played { opacity: 0.34; filter: grayscale(0.75); }
+  .mini-card.back {
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 50%, #1e40af 100%);
+    border-color: #93c5fd;
+    color: rgba(219, 234, 254, 0.65);
+    font-size: 11px;
+  }
+  .mini-suit { font-size: 10px; margin-top: 1px; }
+
+  /* 15-cell remaining deck counter */
+  .counter-box {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border-radius: 8px;
+    background: rgba(15, 29, 52, 0.9);
+    border: 1px solid var(--panel-border);
+  }
+  .counter-grid {
+    display: grid;
+    grid-template-columns: repeat(15, 22px);
+    gap: 1px;
+  }
+  .c-hdr {
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(226, 232, 240, 0.9);
+    color: #0f172a;
+    border-radius: 2px;
+    padding: 1px 0;
+    line-height: 1.2;
+  }
+  .c-hdr.bj { color: var(--red); }
+  .c-hdr.sj { color: #0f766e; }
+  .c-val {
+    text-align: center;
+    font-size: 12px;
+    font-weight: 800;
+    color: #fbbf24;
+    line-height: 1.25;
+    margin-top: 1px;
+  }
+  .c-val.zero { color: #475569; font-weight: 600; }
+  .c-val.high { color: #f87171; }
+
+  /* Buttons & inputs */
+  .btn {
+    border: 1px solid rgba(148, 184, 224, 0.28);
+    background: rgba(30, 58, 95, 0.72);
+    color: #e2e8f0;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, transform 0.08s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: rgba(51, 90, 140, 0.85); border-color: rgba(148, 184, 224, 0.5); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary {
+    background: linear-gradient(180deg, #0284c7, #0369a1);
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  .btn.primary:hover { background: linear-gradient(180deg, #0ea5e9, #0284c7); }
+  .btn.active {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: var(--gold);
+    color: #fde68a;
+  }
+
+  .seed-input {
+    width: 82px;
+    padding: 4px 7px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 184, 224, 0.28);
+    background: rgba(15, 29, 52, 0.9);
+    color: #e2e8f0;
+    font-size: 12px;
+    outline: none;
+  }
+  .seed-input:focus { border-color: var(--accent); }
+
+  /* ===== Main Stage ===== */
+  .main-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .table-wrap {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    background: radial-gradient(ellipse at 50% 48%, var(--felt-center) 0%, var(--felt-mid) 56%, var(--felt-edge) 100%);
+    display: grid;
+    grid-template-columns: 280px 1fr 280px;
+    grid-template-rows: 132px 1fr 180px;
+    padding: 10px 14px 8px 14px;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .table-watermark {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    opacity: 0.08;
+    font-weight: 900;
+    font-size: 46px;
+    letter-spacing: 8px;
+    color: #ffffff;
+  }
+  .table-watermark small {
+    font-size: 14px;
+    letter-spacing: 4px;
+    margin-top: 6px;
+    font-weight: 700;
+  }
+
+  /* Grid placement */
+  .zone-top    { grid-column: 1 / 4; grid-row: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 6px; z-index: 2; }
+  .zone-left   { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 8px; z-index: 2; }
+  .zone-center { grid-column: 2; grid-row: 2; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 86px 1fr 94px; align-items: center; justify-items: center; position: relative; z-index: 2; padding: 4px 6px; }
+  .zone-right  { grid-column: 3; grid-row: 2; display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 8px; z-index: 2; }
+  .zone-bottom { grid-column: 1 / 4; grid-row: 3; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 8px; z-index: 2; }
+
+  /* Center sub-zones for each seat's played cards */
+  .play-top    { grid-column: 1 / 3; grid-row: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; }
+  .play-left   { grid-column: 1; grid-row: 2; justify-self: start; display: flex; flex-direction: column; align-items: flex-start; }
+  .play-right  { grid-column: 2; grid-row: 2; justify-self: end; display: flex; flex-direction: column; align-items: flex-end; }
+  .play-bottom { grid-column: 1 / 3; grid-row: 3; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; }
+
+  .center-banner {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    text-align: center;
+    z-index: 5;
+  }
+  .winner-banner {
+    background: linear-gradient(135deg, rgba(15, 23, 42, 0.94), rgba(30, 58, 138, 0.94));
+    border: 2px solid var(--gold);
+    border-radius: 14px;
+    padding: 14px 26px;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.55);
+  }
+  .winner-banner h2 {
+    font-size: 22px;
+    color: #fde68a;
+    margin-bottom: 4px;
+  }
+  .winner-banner p {
+    font-size: 13px;
+    color: #cbd5e1;
+  }
+
+  .bidding-center-backs {
+    display: flex;
+    gap: 6px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(11, 22, 40, 0.42);
+    border: 1px solid rgba(147, 197, 253, 0.25);
+  }
+  .bidding-back-card {
+    width: 44px;
+    height: 64px;
+    border-radius: 6px;
+    background: linear-gradient(145deg, #3b82f6, #1d4ed8 60%, #1e3a8a);
+    border: 2px solid #bfdbfe;
+    box-shadow: 0 3px 8px rgba(0,0,0,0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(219, 234, 254, 0.55);
+    font-weight: 800;
+    font-size: 15px;
+  }
+
+  /* ===== Seat Header Badge ===== */
+  .seat-header {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(11, 22, 40, 0.78);
+    border: 1.5px solid rgba(148, 184, 224, 0.24);
+    box-shadow: 0 4px 14px rgba(0,0,0,0.28);
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  .seat-header.active {
+    border-color: var(--gold);
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.25), 0 0 18px rgba(251, 191, 36, 0.45);
+  }
+  .seat-tag {
+    font-size: 12px;
+    font-weight: 800;
+    color: #f8fafc;
+  }
+  .role-chip {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(51, 65, 85, 0.8);
+    color: #cbd5e1;
+    font-weight: 700;
+  }
+  .role-chip.landlord {
+    background: linear-gradient(135deg, #f59e0b, #d97706);
+    color: #111827;
+  }
+  .rem-badge {
+    font-size: 12px;
+    font-weight: 800;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .rem-badge.low {
+    background: rgba(239, 68, 68, 0.25);
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.55);
+  }
+  .thinking-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--gold);
+    animation: pulse 1.1s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { transform: scale(0.85); opacity: 0.55; }
+    50% { transform: scale(1.25); opacity: 1; }
+  }
+
+  /* ===== Poker Card Styles ===== */
+  .hand-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    max-width: 100%;
+  }
+  .side-hand-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: 268px;
+  }
+  .side-hand-row {
+    display: flex;
+    align-items: center;
+  }
+
+  .card {
+    position: relative;
+    flex-shrink: 0;
+    background: var(--card-bg);
+    border: 1px solid #94a3b8;
+    border-radius: 6px;
+    color: var(--ink-black);
+    box-shadow: -2px 2px 5px rgba(0, 0, 0, 0.34);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+  }
+  .card.red { color: var(--red); }
+  .card.joker-sj { color: #0f766e; }
+  .card.joker-bj { color: var(--red); }
+  .card.bottom-mark::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 0;
+    height: 0;
+    border-style: solid;
+    border-width: 0 11px 11px 0;
+    border-color: transparent #f59e0b transparent transparent;
+  }
+  .card.face-down {
+    background: linear-gradient(145deg, #2563eb, #1e40af);
+    border-color: #93c5fd;
+  }
+
+  /* Sizes */
+  .card.sz-lg {
+    width: 72px;
+    height: 104px;
+    border-radius: 7px;
+    padding: 4px 5px;
+  }
+  .card.sz-lg .c-rank { font-size: 21px; font-weight: 800; line-height: 1; letter-spacing: -1px; }
+  .card.sz-lg .c-suit { font-size: 16px; line-height: 1; margin-top: 2px; }
+  .card.sz-lg .c-center-suit { position: absolute; right: 7px; bottom: 5px; font-size: 28px; opacity: 0.85; }
+  .card.sz-lg .c-joker { font-size: 12px; font-weight: 900; line-height: 1.05; letter-spacing: 0; writing-mode: vertical-rl; text-orientation: upright; margin-top: 2px; }
+
+  .card.sz-md {
+    width: 54px;
+    height: 78px;
+    border-radius: 6px;
+    padding: 3px 4px;
+  }
+  .card.sz-md .c-rank { font-size: 16px; font-weight: 800; line-height: 1; letter-spacing: -0.8px; }
+  .card.sz-md .c-suit { font-size: 13px; line-height: 1; margin-top: 1px; }
+  .card.sz-md .c-center-suit { position: absolute; right: 5px; bottom: 3px; font-size: 20px; opacity: 0.82; }
+  .card.sz-md .c-joker { font-size: 10px; font-weight: 900; line-height: 1.0; writing-mode: vertical-rl; text-orientation: upright; margin-top: 1px; }
+
+  .card.sz-sm {
+    width: 44px;
+    height: 64px;
+    border-radius: 5px;
+    padding: 2px 3px;
+  }
+  .card.sz-sm .c-rank { font-size: 14px; font-weight: 800; line-height: 1; letter-spacing: -0.8px; }
+  .card.sz-sm .c-suit { font-size: 11px; line-height: 1; margin-top: 1px; }
+  .card.sz-sm .c-center-suit { position: absolute; right: 4px; bottom: 2px; font-size: 15px; opacity: 0.78; }
+  .card.sz-sm .c-joker { font-size: 9px; font-weight: 900; line-height: 0.95; writing-mode: vertical-rl; text-orientation: upright; margin-top: 1px; }
+
+  .card-corner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 22px;
+  }
+  .card.sz-md .card-corner { width: 17px; }
+  .card.sz-sm .card-corner { width: 15px; }
+
+  /* Played table callouts */
+  .play-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .play-stack.align-left { align-items: flex-start; }
+  .play-stack.align-right { align-items: flex-end; }
+
+  .move-tag {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid rgba(148, 184, 224, 0.35);
+    color: #e2e8f0;
+    white-space: nowrap;
+  }
+  .move-tag.bomb {
+    background: linear-gradient(135deg, #f59e0b, #ef4444);
+    border-color: #fde68a;
+    color: #ffffff;
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.55);
+  }
+  .move-tag.wild {
+    border-color: #38bdf8;
+    color: #bae6fd;
+  }
+  .callout-pill {
+    font-size: 18px;
+    font-weight: 900;
+    letter-spacing: 2px;
+    padding: 6px 18px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1.5px solid rgba(148, 184, 224, 0.3);
+    color: #cbd5e1;
+    text-shadow: 0 2px 6px rgba(0,0,0,0.45);
+  }
+  .callout-pill.bid-high {
+    color: #fde68a;
+    border-color: rgba(251, 191, 36, 0.65);
+    background: rgba(217, 119, 6, 0.28);
+  }
+
+  /* ===== Collapsible Right Sidebar ===== */
+  .sidebar {
+    width: 318px;
+    flex-shrink: 0;
+    background: rgba(9, 17, 32, 0.96);
+    border-left: 1px solid var(--panel-border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: width 0.2s;
+  }
+  .sidebar.collapsed { width: 0; border-left: none; }
+
+  .side-section {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--panel-border);
+  }
+  .side-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 700;
+    color: #94a3b8;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .winrate-svg {
+    width: 100%;
+    height: 82px;
+    background: rgba(15, 29, 52, 0.72);
+    border-radius: 8px;
+    border: 1px solid rgba(148, 184, 224, 0.14);
+    display: block;
+  }
+
+  .cand-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .cand-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: rgba(15, 29, 52, 0.7);
+    border: 1px solid rgba(148, 184, 224, 0.12);
+  }
+  .cand-row.top1 {
+    border-color: rgba(56, 189, 248, 0.5);
+    background: rgba(14, 116, 144, 0.22);
+  }
+  .cand-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    gap: 6px;
+  }
+  .cand-lbl { font-weight: 700; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cand-prob { font-weight: 800; color: #7dd3fc; font-variant-numeric: tabular-nums; }
+  .cand-bar-bg {
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(51, 65, 85, 0.7);
+    overflow: hidden;
+  }
+  .cand-bar-fill {
+    height: 100%;
+    border-radius: 2px;
+    background: linear-gradient(90deg, #38bdf8, #818cf8);
+  }
+  .cand-bar-fill.search-ev {
+    background: linear-gradient(90deg, #f59e0b, #fbbf24);
+  }
+  .mode-badge {
+    font-size: 10px;
+    font-weight: 800;
+    padding: 1px 5px;
+    border-radius: 4px;
+    margin-left: 4px;
+    vertical-align: middle;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .mode-badge.search {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fde68a;
+    border-color: rgba(251, 191, 36, 0.5);
+  }
+
+  .history-section {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 10px 12px;
+  }
+  .history-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 4px;
+  }
+  .hist-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+    background: rgba(15, 29, 52, 0.55);
+    border: 1px solid transparent;
+    color: #cbd5e1;
+  }
+  .hist-item:hover { background: rgba(30, 58, 95, 0.75); }
+  .hist-item.current {
+    border-color: var(--gold);
+    background: rgba(245, 158, 11, 0.16);
+    color: #fef3c7;
+  }
+  .hist-step {
+    font-size: 11px;
+    color: #64748b;
+    font-variant-numeric: tabular-nums;
+    min-width: 24px;
+  }
+  .hist-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ===== Bottom Playback Dock ===== */
+  .dock {
+    height: 58px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 0 16px;
+    background: rgba(9, 17, 32, 0.96);
+    border-top: 1px solid var(--panel-border);
+    z-index: 20;
+  }
+  .dock-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dock-scrubber {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 160px;
+  }
+  .dock-scrubber input[type="range"] {
+    flex: 1;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+  .event-strip {
+    max-width: 340px;
+    font-size: 12px;
+    color: #cbd5e1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .speed-group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .speed-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 184, 224, 0.24);
+    background: rgba(15, 29, 52, 0.85);
+    color: #94a3b8;
+    cursor: pointer;
+  }
+  .speed-btn.active {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: #38bdf8;
+    color: #e0f2fe;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top HUD -->
+  <header class="topbar">
+    <div class="top-left">
+      <div class="brand">
+        <span id="connDot" class="brand-dot"></span>
+        <span>FIEND Arena</span>
+      </div>
+      <span id="ckptPill" class="pill">加载中...</span>
+      <span id="bidPill" class="pill gold">叫分: --</span>
+      <input id="seedInput" class="seed-input" type="number" placeholder="Seed" title="输入指定 Seed 后点击新开一局" />
+      <button id="btnNewGame" class="btn primary" title="随机或按指定 Seed 开新局 (快捷键 N)">新开一局</button>
+      <button id="btnReplaySeed" class="btn" title="用当前 Seed 重新发牌">重打本局</button>
+    </div>
+
+    <div class="top-center">
+      <div class="bottom-strip-box">
+        <span class="strip-label">底牌</span>
+        <div id="bottomMiniCards" class="bottom-mini-cards"></div>
+      </div>
+      <div class="counter-box" title="当前场上尚未打出的牌（四家手牌 + 未翻开底牌）">
+        <span class="strip-label">剩余</span>
+        <div id="counterGrid" class="counter-grid"></div>
+      </div>
+    </div>
+
+    <div class="top-right">
+      <button id="btnReveal" class="btn active" title="切换四家明牌/仅看底部">四家明牌</button>
+      <button id="btnAutoNext" class="btn" title="一局结束后自动开始下一局">连播下局</button>
+      <button id="btnExport" class="btn" title="导出当前对局 JSON 回放">导出回放</button>
+      <button id="btnSidebar" class="btn active" title="展开/收起右侧 AI 分析栏">AI 透视</button>
+    </div>
+  </header>
+
+  <!-- Main Stage -->
+  <main class="main-stage">
+    <section class="table-wrap">
+      <div class="table-watermark">
+        <span>宁波斗地主</span>
+        <small>FIEND 4-AI SPECTATOR ARENA</small>
+      </div>
+
+      <!-- Seat 2 (Top) -->
+      <div class="zone-top">
+        <div id="hdr-2" class="seat-header"></div>
+        <div id="hand-2" class="hand-row"></div>
+      </div>
+
+      <!-- Seat 3 (Left) -->
+      <div class="zone-left">
+        <div id="hdr-3" class="seat-header"></div>
+        <div id="hand-3" class="side-hand-wrap"></div>
+      </div>
+
+      <!-- Center Played Cards Area -->
+      <div class="zone-center">
+        <div id="play-2" class="play-top"></div>
+        <div id="play-3" class="play-left"></div>
+        <div id="play-1" class="play-right"></div>
+        <div id="play-0" class="play-bottom"></div>
+        <div id="centerBanner" class="center-banner"></div>
+      </div>
+
+      <!-- Seat 1 (Right) -->
+      <div class="zone-right">
+        <div id="hdr-1" class="seat-header"></div>
+        <div id="hand-1" class="side-hand-wrap"></div>
+      </div>
+
+      <!-- Seat 0 (Bottom) -->
+      <div class="zone-bottom">
+        <div id="hdr-0" class="seat-header"></div>
+        <div id="hand-0" class="hand-row"></div>
+      </div>
+    </section>
+
+    <!-- Collapsible Right Insight Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="side-section">
+        <div class="side-title">
+          <span>地主胜率曲线 (OracleCritic)</span>
+          <span id="llWinText" style="color:#fde68a;font-weight:800;">--</span>
+        </div>
+        <svg id="winrateSvg" class="winrate-svg" viewBox="0 0 290 82" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">
+          <span id="insightTitle">AI 决策透视</span>
+          <span id="insightLatency" style="color:#64748b;">--</span>
+        </div>
+        <div id="candList" class="cand-list"></div>
+      </div>
+
+      <div class="history-section">
+        <div class="side-title">
+          <span>出牌流水（点击回看）</span>
+          <span id="histCount" style="color:#64748b;">0 步</span>
+        </div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Bottom Playback Dock -->
+  <footer class="dock">
+    <div class="dock-controls">
+      <button id="btnStart" class="btn" title="回到开局">⏮</button>
+      <button id="btnPrev" class="btn" title="上一步 (←)">◀ 上一步</button>
+      <button id="btnPlayPause" class="btn primary" title="播放 / 暂停 (Space)">⏸ 暂停</button>
+      <button id="btnNext" class="btn" title="下一步 (→)">下一步 ▶</button>
+      <button id="btnEnd" class="btn" title="跳到最新一步">⏭</button>
+    </div>
+
+    <div class="dock-scrubber">
+      <input id="stepSlider" type="range" min="0" max="0" value="0" />
+      <span id="stepPill" class="pill">0 / 0</span>
+      <span id="eventText" class="event-strip">等待连接...</span>
+    </div>
+
+    <div class="speed-group">
+      <button class="speed-btn" data-ms="400">0.4s</button>
+      <button class="speed-btn active" data-ms="1000">1.0s</button>
+      <button class="speed-btn" data-ms="1800">1.8s</button>
+      <button class="speed-btn" data-ms="3000">3.0s</button>
+    </div>
+  </footer>
+</div>
+
+<script>
+const SUIT_GLYPH = { S: "♠", H: "♥", C: "♣", D: "♦", SJ: "★", BJ: "★" };
+const UI_RANKS = ["王", "王", "2", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3"];
+
+let curState = null;
+let revealAllHands = true;
+let sidebarOpen = true;
+let seekInFlight = false;
+let pendingSeekStep = null;
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function postJSON(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  })
+    .then(async (r) => {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(data.error || `HTTP ${r.status}`);
+      }
+      return data;
+    })
+    .catch((err) => {
+      console.error(`POST ${url} failed:`, err);
+      return null;
+    });
+}
+
+function queueSeek(step) {
+  pendingSeekStep = step;
+  if (seekInFlight) return;
+  const flush = () => {
+    if (pendingSeekStep === null) {
+      seekInFlight = false;
+      return;
+    }
+    const target = pendingSeekStep;
+    pendingSeekStep = null;
+    seekInFlight = true;
+    postJSON("/api/control", { action: "seek", step: target }).finally(() => {
+      if (pendingSeekStep !== null) {
+        flush();
+      } else {
+        seekInFlight = false;
+      }
+    });
+  };
+  flush();
+}
+
+function makeCardEl(card, sizeCls, overlapPx, faceDown = false) {
+  const el = document.createElement("div");
+  el.className = `card ${sizeCls}`;
+  if (overlapPx !== 0) el.style.marginLeft = `${overlapPx}px`;
+
+  if (faceDown) {
+    el.classList.add("face-down");
+    return el;
+  }
+  if (card.is_bottom) el.classList.add("bottom-mark");
+
+  if (card.suit === "BJ" || card.suit === "SJ") {
+    el.classList.add(card.suit === "BJ" ? "joker-bj" : "joker-sj");
+    el.innerHTML = `<div class="card-corner"><span class="c-joker">JOKER</span></div><span class="c-center-suit">${card.suit === "BJ" ? "大" : "小"}</span>`;
+    return el;
+  }
+
+  if (card.suit === "H" || card.suit === "D") el.classList.add("red");
+  const glyph = SUIT_GLYPH[card.suit] || "";
+  el.innerHTML = `
+    <div class="card-corner">
+      <span class="c-rank">${escHtml(card.rank)}</span>
+      <span class="c-suit">${glyph}</span>
+    </div>
+    <span class="c-center-suit">${glyph}</span>
+  `;
+  return el;
+}
+
+function renderTopBar(st) {
+  document.getElementById("ckptPill").textContent = `${st.ckpt_label} · Seed #${st.seed}`;
+  const bidTxt = st.highest_bid > 0
+    ? `叫分: ${st.highest_bid}分${st.landlord >= 0 ? ` · 地主 P${st.landlord}` : ""}`
+    : (st.phase === "bidding" ? "叫分阶段" : "叫分: --");
+  document.getElementById("bidPill").textContent = bidTxt;
+
+  // Bottom 8 cards bar
+  const bWrap = document.getElementById("bottomMiniCards");
+  bWrap.innerHTML = "";
+  (st.bottom_cards || []).forEach((c) => {
+    const d = document.createElement("div");
+    if (!st.bottom_revealed) {
+      d.className = "mini-card back";
+      d.textContent = "底";
+    } else {
+      d.className = "mini-card";
+      if (c.played) d.classList.add("played");
+      if (c.suit === "BJ") {
+        d.classList.add("joker-bj");
+        d.innerHTML = `<span>大</span><span class="mini-suit">王</span>`;
+      } else if (c.suit === "SJ") {
+        d.classList.add("joker-sj");
+        d.innerHTML = `<span>小</span><span class="mini-suit">王</span>`;
+      } else {
+        if (c.suit === "H" || c.suit === "D") d.classList.add("red");
+        d.innerHTML = `<span>${escHtml(c.rank)}</span><span class="mini-suit">${SUIT_GLYPH[c.suit] || ""}</span>`;
+      }
+    }
+    bWrap.appendChild(d);
+  });
+
+  // 15-cell remaining counter
+  const cGrid = document.getElementById("counterGrid");
+  cGrid.innerHTML = "";
+  UI_RANKS.forEach((rk, i) => {
+    const h = document.createElement("div");
+    h.className = "c-hdr" + (i === 0 ? " bj" : i === 1 ? " sj" : "");
+    h.textContent = i === 0 ? "大" : i === 1 ? "小" : rk;
+    cGrid.appendChild(h);
+  });
+  (st.remaining_ui || []).forEach((v) => {
+    const d = document.createElement("div");
+    d.className = "c-val" + (v === 0 ? " zero" : v >= 4 ? " high" : "");
+    d.textContent = String(v);
+    cGrid.appendChild(d);
+  });
+
+  // Auto-next button state
+  const autoNextBtn = document.getElementById("btnAutoNext");
+  autoNextBtn.classList.toggle("active", Boolean(st.playback && st.playback.auto_next_game));
+}
+
+function renderSeatHeader(seat) {
+  const hdr = document.getElementById(`hdr-${seat.seat}`);
+  hdr.className = "seat-header" + (seat.is_active ? " active" : "");
+  const roleCls = seat.is_landlord ? "role-chip landlord" : "role-chip";
+  const roleText = seat.is_landlord ? "👑 地主" : seat.role.replace(/\(.+?\)/, "");
+  const remCls = seat.rem_count <= 5 ? "rem-badge low" : "rem-badge";
+  const dot = seat.is_active ? `<span class="thinking-dot" title="当前行动"></span>` : "";
+  hdr.innerHTML = `
+    ${dot}
+    <span class="seat-tag">${escHtml(seat.name)}</span>
+    <span class="${roleCls}">${escHtml(roleText)}</span>
+    <span class="${remCls}">${Number(seat.rem_count) || 0}张</span>
+  `;
+}
+
+function renderHorizontalHand(containerId, cards, sizeCls, maxWidthPx, cardW, faceDown) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = "";
+  const n = cards.length;
+  if (n === 0) return;
+  let step = Math.round(cardW * 0.44);
+  if (n > 1) {
+    const fitStep = Math.floor((maxWidthPx - cardW) / (n - 1));
+    step = Math.max(16, Math.min(step, fitStep));
+  }
+  const overlap = step - cardW;
+  cards.forEach((c, idx) => {
+    el.appendChild(makeCardEl(c, sizeCls, idx === 0 ? 0 : overlap, faceDown));
+  });
+}
+
+function renderSideHand(containerId, cards, alignRight, faceDown) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = "";
+  const n = cards.length;
+  if (n === 0) return;
+  const maxPerRow = 12;
+  const rows = [];
+  for (let i = 0; i < n; i += maxPerRow) {
+    rows.push(cards.slice(i, i + maxPerRow));
+  }
+  rows.forEach((rcards) => {
+    const row = document.createElement("div");
+    row.className = "side-hand-row";
+    if (alignRight) row.style.justifyContent = "flex-end";
+    const m = rcards.length;
+    const cardW = 44;
+    const maxW = 264;
+    let step = 20;
+    if (m > 1) {
+      step = Math.max(15, Math.min(22, Math.floor((maxW - cardW) / (m - 1))));
+    }
+    const overlap = step - cardW;
+    rcards.forEach((c, idx) => {
+      row.appendChild(makeCardEl(c, "sz-sm", idx === 0 ? 0 : overlap, faceDown));
+    });
+    el.appendChild(row);
+  });
+}
+
+function renderSeatTable(seat) {
+  const el = document.getElementById(`play-${seat.seat}`);
+  el.innerHTML = "";
+  const tbl = seat.table;
+  if (!tbl) return;
+
+  if (tbl.type === "pass" || tbl.type === "bid") {
+    const p = document.createElement("div");
+    p.className = "callout-pill" + (tbl.type === "bid" && tbl.bid > 0 ? " bid-high" : "");
+    p.textContent = tbl.label;
+    el.appendChild(p);
+    return;
+  }
+
+  if (tbl.type === "play") {
+    const stack = document.createElement("div");
+    stack.className = "play-stack" + (seat.seat === 3 ? " align-left" : seat.seat === 1 ? " align-right" : "");
+    const tag = document.createElement("div");
+    tag.className = "move-tag" + (tbl.is_bomb ? " bomb" : tbl.has_wild ? " wild" : "");
+    tag.textContent = tbl.label + (tbl.has_wild ? " · 含王" : "");
+    stack.appendChild(tag);
+
+    const row = document.createElement("div");
+    row.className = "hand-row";
+    const cards = tbl.cards || [];
+    const cardW = 54;
+    const maxW = (seat.seat === 1 || seat.seat === 3) ? 280 : 480;
+    let step = 25;
+    if (cards.length > 1) {
+      step = Math.max(16, Math.min(26, Math.floor((maxW - cardW) / (cards.length - 1))));
+    }
+    const overlap = step - cardW;
+    cards.forEach((c, idx) => {
+      row.appendChild(makeCardEl(c, "sz-md", idx === 0 ? 0 : overlap, false));
+    });
+    stack.appendChild(row);
+    el.appendChild(stack);
+  }
+}
+
+function renderCenterBanner(st) {
+  const el = document.getElementById("centerBanner");
+  el.innerHTML = "";
+  if (st.done) {
+    const teamTxt = st.winner_team === "landlord" ? "👑 地主获胜！" : "🎉 农民联军获胜！";
+    el.innerHTML = `
+      <div class="winner-banner">
+        <h2>${teamTxt}</h2>
+        <p>P${st.winner_player} 率先出完所有手牌 · 共 ${st.total_steps} 步 (Seed #${st.seed})</p>
+      </div>
+    `;
+    return;
+  }
+  if (st.phase === "bidding" && !st.bottom_revealed) {
+    const box = document.createElement("div");
+    box.className = "bidding-center-backs";
+    for (let i = 0; i < 8; i++) {
+      const c = document.createElement("div");
+      c.className = "bidding-back-card";
+      c.textContent = "底";
+      box.appendChild(c);
+    }
+    el.appendChild(box);
+  }
+}
+
+function renderSidebar(st) {
+  // 1) Win-rate sparkline
+  const svg = document.getElementById("winrateSvg");
+  const curve = st.ll_win_curve || [];
+  const llText = document.getElementById("llWinText");
+  if (curve.length === 0) {
+    llText.textContent = "--";
+    svg.innerHTML = `<line x1="0" y1="41" x2="290" y2="41" stroke="rgba(148,163,184,0.28)" stroke-dasharray="4 4" />
+      <text x="145" y="45" text-anchor="middle" fill="#64748b" font-size="11">进入出牌阶段后显示地主胜率</text>`;
+  } else {
+    const lastP = curve[curve.length - 1].prob;
+    llText.textContent = `${(lastP * 100).toFixed(1)}%`;
+    const w = 290, h = 82, padX = 8, padY = 8;
+    const n = curve.length;
+    const pts = curve.map((pt, i) => {
+      const x = n === 1 ? w / 2 : padX + (i / (n - 1)) * (w - padX * 2);
+      const y = padY + (1 - pt.prob) * (h - padY * 2);
+      return [x, y];
+    });
+    const poly = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const area = `${pts[0][0].toFixed(1)},${h - padY} ${poly} ${pts[pts.length - 1][0].toFixed(1)},${h - padY}`;
+    const [lx, ly] = pts[pts.length - 1];
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="wrGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="rgba(148,163,184,0.28)" stroke-dasharray="4 4" />
+      <polygon points="${area}" fill="url(#wrGrad)" />
+      <polyline points="${poly}" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />
+      <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="3.5" fill="#fef08a" stroke="#d97706" stroke-width="1.5" />
+    `;
+  }
+
+  // 2) AI Decision Insight
+  const ins = st.last_insight;
+  const titleEl = document.getElementById("insightTitle");
+  const latEl = document.getElementById("insightLatency");
+  const listEl = document.getElementById("candList");
+  listEl.innerHTML = "";
+  if (!ins) {
+    titleEl.textContent = "AI 决策透视";
+    latEl.textContent = "--";
+    listEl.innerHTML = `<div style="font-size:12px;color:#64748b;">等待第一步 AI 决策...</div>`;
+  } else {
+    const isSearch = Boolean(ins.used_search || ins.metric === "search_ev");
+    const modeTag = ins.phase === "bidding"
+      ? `<span class="mode-badge">Bid</span>`
+      : isSearch
+        ? `<span class="mode-badge search">Search EV</span>`
+        : `<span class="mode-badge">Policy</span>`;
+    titleEl.innerHTML = `P${Number(ins.seat)} 决策 · ${escHtml(ins.chosen_label)} ${modeTag}`;
+    latEl.textContent = `${ins.elapsed_ms} ms`;
+    (ins.candidates || []).slice(0, 4).forEach((c, idx) => {
+      const hasSearchEv = isSearch && c.search_ev !== undefined && c.search_ev !== null;
+      const barPct = Math.max(0, Math.min(100, (hasSearchEv ? c.search_ev : (c.prob || 0)) * 100));
+      const priorPct = Math.max(0, Math.min(100, (c.prob || 0) * 100));
+      const metricText = hasSearchEv
+        ? `EV ${barPct.toFixed(1)}% · P ${priorPct.toFixed(0)}%`
+        : `${barPct.toFixed(1)}%`;
+      const row = document.createElement("div");
+      row.className = "cand-row" + (idx === 0 ? " top1" : "");
+      const sub = c.cards ? ` (${c.cards})` : "";
+      row.innerHTML = `
+        <div class="cand-top">
+          <span class="cand-lbl">${idx + 1}. ${escHtml(c.label)}${escHtml(sub)}</span>
+          <span class="cand-prob">${metricText}</span>
+        </div>
+        <div class="cand-bar-bg"><div class="cand-bar-fill${hasSearchEv ? " search-ev" : ""}" style="width:${barPct.toFixed(1)}%"></div></div>
+      `;
+      listEl.appendChild(row);
+    });
+  }
+
+  // 3) History log
+  const histEl = document.getElementById("historyList");
+  const hist = st.history || [];
+  document.getElementById("histCount").textContent = `${hist.length} 步`;
+  histEl.innerHTML = "";
+  hist.forEach((ev) => {
+    const item = document.createElement("div");
+    item.className = "hist-item" + (ev.step === st.view_step ? " current" : "");
+    item.innerHTML = `<span class="hist-step">#${Number(ev.step)}</span><span class="hist-text">${escHtml(ev.text)}</span>`;
+    item.onclick = () => postJSON("/api/control", { action: "seek", step: ev.step });
+    histEl.appendChild(item);
+  });
+  if (st.at_live_head) {
+    histEl.scrollTop = histEl.scrollHeight;
+  }
+}
+
+function renderDock(st) {
+  const pb = st.playback || {};
+  const btnPP = document.getElementById("btnPlayPause");
+  btnPP.textContent = pb.playing ? "⏸ 暂停" : "▶ 播放";
+
+  const slider = document.getElementById("stepSlider");
+  slider.max = String(st.total_steps || 0);
+  slider.value = String(st.view_step || 0);
+
+  const suffix = st.at_live_head ? "" : " (回看)";
+  document.getElementById("stepPill").textContent = `Step ${st.view_step} / ${st.total_steps}${suffix}`;
+  document.getElementById("eventText").textContent = st.event_text || "";
+
+  document.querySelectorAll(".speed-btn").forEach((b) => {
+    const ms = Number(b.dataset.ms);
+    b.classList.toggle("active", ms === Number(pb.interval_ms));
+  });
+}
+
+function renderAll(st) {
+  curState = st;
+  renderTopBar(st);
+
+  const seats = st.seats || [];
+  seats.forEach((seat) => {
+    renderSeatHeader(seat);
+    renderSeatTable(seat);
+  });
+
+  // Render hands (all face-up in spectator mode unless user toggled off)
+  const tableW = Math.max(640, document.querySelector(".table-wrap").clientWidth - 40);
+  if (seats[0]) renderHorizontalHand("hand-0", seats[0].hand, "sz-lg", Math.min(1180, tableW), 72, false);
+  if (seats[2]) renderHorizontalHand("hand-2", seats[2].hand, "sz-sm", Math.min(920, tableW - 120), 44, !revealAllHands);
+  if (seats[3]) renderSideHand("hand-3", seats[3].hand, false, !revealAllHands);
+  if (seats[1]) renderSideHand("hand-1", seats[1].hand, true, !revealAllHands);
+
+  renderCenterBanner(st);
+  renderSidebar(st);
+  renderDock(st);
+}
+
+// ===== Controls wiring =====
+document.getElementById("btnNewGame").onclick = () => {
+  const raw = document.getElementById("seedInput").value.trim();
+  const parsed = raw ? Number.parseInt(raw, 10) : null;
+  const seed = Number.isFinite(parsed) ? parsed : null;
+  postJSON("/api/new_game", { seed, auto_play: true });
+};
+document.getElementById("btnReplaySeed").onclick = () => {
+  if (!curState) return;
+  postJSON("/api/new_game", { seed: curState.seed, auto_play: true });
+};
+document.getElementById("btnPlayPause").onclick = () => postJSON("/api/control", { action: "toggle" });
+document.getElementById("btnPrev").onclick = () => postJSON("/api/control", { action: "step_prev" });
+document.getElementById("btnNext").onclick = () => postJSON("/api/control", { action: "step_next" });
+document.getElementById("btnStart").onclick = () => postJSON("/api/control", { action: "seek_start" });
+document.getElementById("btnEnd").onclick = () => postJSON("/api/control", { action: "seek_end" });
+
+document.getElementById("stepSlider").addEventListener("input", (e) => {
+  queueSeek(Number(e.target.value));
+});
+
+document.querySelectorAll(".speed-btn").forEach((b) => {
+  b.onclick = () => postJSON("/api/control", { interval_ms: Number(b.dataset.ms) });
+});
+
+document.getElementById("btnReveal").onclick = () => {
+  revealAllHands = !revealAllHands;
+  const btn = document.getElementById("btnReveal");
+  btn.classList.toggle("active", revealAllHands);
+  btn.textContent = revealAllHands ? "四家明牌" : "仅看底部";
+  if (curState) renderAll(curState);
+};
+
+document.getElementById("btnAutoNext").onclick = () => {
+  const nextVal = !(curState && curState.playback && curState.playback.auto_next_game);
+  postJSON("/api/control", { auto_next_game: nextVal });
+};
+
+document.getElementById("btnExport").onclick = () => {
+  window.open("/api/export", "_blank");
+};
+
+document.getElementById("btnSidebar").onclick = () => {
+  sidebarOpen = !sidebarOpen;
+  document.getElementById("sidebar").classList.toggle("collapsed", !sidebarOpen);
+  document.getElementById("btnSidebar").classList.toggle("active", sidebarOpen);
+  setTimeout(() => { if (curState) renderAll(curState); }, 220);
+};
+
+window.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    postJSON("/api/control", { action: "toggle" });
+  } else if (e.code === "ArrowLeft") {
+    e.preventDefault();
+    postJSON("/api/control", { action: "step_prev" });
+  } else if (e.code === "ArrowRight") {
+    e.preventDefault();
+    postJSON("/api/control", { action: "step_next" });
+  } else if (e.key === "n" || e.key === "N") {
+    e.preventDefault();
+    postJSON("/api/new_game", { seed: null, auto_play: true });
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (curState) renderAll(curState);
+});
+
+// ===== SSE Stream Connection =====
+function connectSSE() {
+  const dot = document.getElementById("connDot");
+  const es = new EventSource("/api/events");
+  es.onopen = () => dot.classList.remove("off");
+  es.onmessage = (evt) => {
+    try {
+      const data = JSON.parse(evt.data);
+      renderAll(data);
+    } catch (err) {
+      console.error("SSE parse error", err);
+    }
+  };
+  es.onerror = () => {
+    dot.classList.add("off");
+    es.close();
+    setTimeout(connectSSE, 1500);
+  };
+}
+
+fetch("/api/state").then((r) => r.json()).then(renderAll).catch(() => {});
+connectSSE();
+</script>
+</body>
+</html>

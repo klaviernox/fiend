@@ -270,6 +270,219 @@ def test_snapshot_reconciler_multi_step_unseen_recovery_and_dirty_frame():
     assert len(rec.session.hist_actions) == prev_len - 1
 
 
+def test_snapshot_reconciler_wildcard_substituted_table_display():
+    """Verify web UI rendering wildcards as substituted natural ranks (e.g. 7x3+SJ -> '7 7 7 7') reconciles cleanly."""
+    rec = SnapshotReconciler(my_seat=0)
+    # Give seat 0 four 9s + SJ + other cards (25 total), landlord=1 (33 cards), P3 holds 7x3 + SJ
+    my_hand = parse_cards("9x4 SJ A A A A Q Q Q Q 2 2 2 K K 8 8 4 4 7 6 5")
+    assert sum(my_hand) == 25
+    unseen = [8 - my_hand[r] if r < 13 else 2 - my_hand[r] for r in range(15)]
+
+    r0 = rec.sync_frame(
+        {
+            "phase": "playing",
+            "my_seat": 0,
+            "active_seat": 1,
+            "timer_val": 25,
+            "landlord": 1,
+            "bid": 3,
+            "my_hand": my_hand,
+            "seat_table": [None, None, None, None],
+            "unseen_counter": unseen,
+        }
+    )
+    assert r0["status"] == "ok"
+
+    # P1 leads single 2, P2 passes, P3 plays soft 4-bomb (7x3 + SJ) which web UI displays as "7 7 7 7"!
+    unseen_after_p1 = list(unseen)
+    unseen_after_p1[12] -= 1  # single 2
+    assert rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 2,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": [None, "2", None, None],
+            "unseen_counter": unseen_after_p1,
+        }
+    )["status"] == "ok"
+
+    assert rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 3,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": [None, "2", "PASS", None],
+            "unseen_counter": unseen_after_p1,
+        }
+    )["status"] == "ok"
+
+    unseen_after_p3 = list(unseen_after_p1)
+    unseen_after_p3[4] -= 3   # three 7s
+    unseen_after_p3[13] -= 1  # one SJ
+    r_p3 = rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 0,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": [None, "2", "PASS", "7 7 7 7"],  # logical display of 7x3 + SJ!
+            "unseen_counter": unseen_after_p3,
+        }
+    )
+    assert r_p3["status"] == "ok"
+    assert rec.session.rem_counts[3] == 21
+    assert rec.session.last_move.type == MoveType.BOMB and rec.session.last_move.length == 4
+
+    # Now P0 (self) beats 4-bomb[7] with soft 5-bomb (9x4 + SJ) which web UI displays as "9 9 9 9 9"!
+    my_hand_after = list(my_hand)
+    my_hand_after[6] -= 4   # four 9s
+    my_hand_after[13] -= 1  # one SJ
+    r_p0 = rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 1,
+            "timer_val": 15,
+            "my_hand": my_hand_after,
+            "seat_table": ["9 9 9 9 9", None, "PASS", "7 7 7 7"],  # logical display of 9x4 + SJ!
+            "unseen_counter": unseen_after_p3,
+        }
+    )
+    assert r_p0["status"] == "ok"
+    assert rec.session.rem_counts[0] == 20
+    assert rec.session.last_move.type == MoveType.BOMB and rec.session.last_move.length == 5
+
+
+def test_snapshot_reconciler_occluded_my_hand_does_not_poison_baseline():
+    """Verify a transient occluded my_hand snapshot on opponent's turn never poisons prev_my_hand."""
+    rec = SnapshotReconciler(my_seat=0)
+    my_hand = parse_cards("9x4 SJ A A A A Q Q Q Q 2 2 2 K K 8 8 4 4 7 6 5")
+    unseen = [8 - my_hand[r] if r < 13 else 2 - my_hand[r] for r in range(15)]
+
+    assert rec.sync_frame(
+        {
+            "phase": "playing",
+            "my_seat": 0,
+            "active_seat": 3,
+            "timer_val": 25,
+            "landlord": 3,
+            "bid": 3,
+            "my_hand": my_hand,
+            "seat_table": [None, None, None, None],
+            "unseen_counter": unseen,
+        }
+    )["status"] == "ok"
+
+    # P3 plays a 6-bomb of 3s; on this exact frame my_hand is transiently occluded down to 2 cards!
+    unseen_after_p3 = list(unseen)
+    unseen_after_p3[0] -= 6
+    occluded_hand = parse_cards("9 2")
+    r1 = rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 0,
+            "timer_val": 5,
+            "my_hand": occluded_hand,
+            "seat_table": [None, None, None, "3 3 3 3 3 3"],
+            "unseen_counter": unseen_after_p3,
+        }
+    )
+    assert r1["status"] == "ok"
+    assert rec.prev_my_hand == my_hand  # MUST stay anchored to committed session.my_hand!
+
+    # Next frame: banner clears (full 25-card hand restored) and P0 passes cleanly!
+    r2 = rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 1,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": ["PASS", None, None, "3 3 3 3 3 3"],
+            "unseen_counter": unseen_after_p3,
+        }
+    )
+    assert r2["status"] == "ok"
+    assert rec.session.rem_counts[0] == 25
+    assert rec.session.current_player == 1
+
+
+def test_snapshot_reconciler_multi_opponent_wildcard_attribution_and_ambiguity():
+    """Verify multi-opponent same-frame wildcard plays fix physical ledger when unique and reject when ambiguous."""
+    rec = SnapshotReconciler(my_seat=0)
+    my_hand = parse_cards("A A A A K K K K Q Q Q Q J J J 10 10 10 6 6 5 5 4 4 3")
+    assert sum(my_hand) == 25
+    unseen = [8 - my_hand[r] if r < 13 else 2 - my_hand[r] for r in range(15)]
+
+    assert rec.sync_frame(
+        {
+            "phase": "playing",
+            "my_seat": 0,
+            "active_seat": 1,
+            "timer_val": 25,
+            "landlord": 1,
+            "bid": 3,
+            "my_hand": my_hand,
+            "seat_table": [None, None, None, None],
+            "unseen_counter": unseen,
+        }
+    )["status"] == "ok"
+
+    # Case 1 (Unambiguous): in one polling window, P1 plays soft 4-bomb (7x3 + SJ -> displayed "7 7 7 7")
+    # and P2 beats with hard 4-bomb ("8 8 8 8"). Excess rank '7' belongs uniquely to P1!
+    unseen_after_12 = list(unseen)
+    unseen_after_12[4] -= 3   # three 7s
+    unseen_after_12[13] -= 1  # one SJ
+    unseen_after_12[5] -= 4   # four 8s
+    r_ok = rec.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 3,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": [None, "7 7 7 7", "8 8 8 8", None],
+            "unseen_counter": unseen_after_12,
+        }
+    )
+    assert r_ok["status"] == "ok"
+    assert r_ok["warnings"] == []
+    assert rec.session.unseen_cards() == unseen_after_12
+    assert rec.session.played_cards[1][13] == 1  # SJ physically charged to P1
+    assert rec.session.played_cards[1][4] == 3   # only 3 natural 7s charged to P1
+    assert rec.session.played_cards[2][5] == 4   # four 8s charged to P2
+
+    # Case 2 (Ambiguous): P3 and P1 both have 9s on table with 1 SJ consumed -> cannot tell who used SJ -> pending!
+    rec2 = SnapshotReconciler(my_seat=0)
+    assert rec2.sync_frame(
+        {
+            "phase": "playing",
+            "my_seat": 0,
+            "active_seat": 1,
+            "timer_val": 25,
+            "landlord": 1,
+            "bid": 3,
+            "my_hand": my_hand,
+            "seat_table": [None, None, None, None],
+            "unseen_counter": unseen,
+        }
+    )["status"] == "ok"
+    unseen_amb = list(unseen)
+    unseen_amb[6] -= 8   # eight physical 9s across 4-bomb(9) + 5-bomb(9) with 1 SJ
+    unseen_amb[13] -= 1  # one SJ
+    r_amb = rec2.sync_frame(
+        {
+            "phase": "playing",
+            "active_seat": 3,
+            "timer_val": 15,
+            "my_hand": my_hand,
+            "seat_table": [None, "9 9 9 9", "9 9 9 9 9", None],
+            "unseen_counter": unseen_amb,
+        }
+    )
+    assert r_amb["status"] == "pending"
+    assert rec2.session.unseen_cards() == unseen  # ledger completely untouched!
+
+
 def test_http_advisor_server_roundtrip():
     """Spin up real local HTTP advisor server on ephemeral port and verify /health, /sync_frame, /recommend, /undo."""
     with tempfile.TemporaryDirectory() as td:
@@ -355,9 +568,11 @@ def test_http_advisor_server_roundtrip():
             assert len(rec_play["top_moves"]) >= 1
             assert "FIEND 出牌建议" in rec_play["text_hint"]
 
-            # 3) Explicit /state and /reset
+            # 3) Explicit /state, /replay, and /reset
             s_cur = _req("GET", "/state")
             assert s_cur["state"]["phase"] == "playing" and s_cur["state"]["landlord"] == 0
+            r_rep = _req("GET", "/replay")
+            assert r_rep["status"] == "ok" and r_rep["replay"]["landlord"] == 0
             r_rst = _req("POST", "/reset", {})
             assert r_rst["state"]["phase"] == "waiting"
         finally:

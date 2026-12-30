@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 fiend-play = "fiend.cli.play:main"
+fiend-web = "fiend.cli.web:main"
 
 [tool.setuptools.packages.find]
 include = ["fiend*"]
