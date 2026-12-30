@@ -71,9 +71,10 @@ flowchart LR
 - 共享 `OracleCritic`（`2.34M` 参数）直接预测当前行动方所属阵营的获胜概率 $\hat{p} = \sigma(\text{logit}_p) \in (0, 1)$，与零和期望回报成仿射映射：$\hat{V}_{\text{LL}} = (2\hat{p} - 1) \cdot 3M$，$\hat{V}_{\text{P}} = (2\hat{p} - 1) \cdot M$。
 - 在概率空间按**全局决策步序列**计算阵营符号对齐的 $\gamma = 1.0$、$\lambda = 0.97$ GAE($\lambda$)（`GlobalEpisodeGAETracker`）：复用每步已计算的 `OracleCritic` 估值（含历史池冻结对手步）统一折算到地主视角 $p_t^{\text{LL}}$ 做全局后向传播，再按席位分发 $(A_t, p_t^{\text{target}})$；Rollout 截断处按实时叫分倍率与两阵营零和关系自举，自举目标 $p_t^{\text{target}} = \hat{p}_t + A_t^{(p)}$ 严格满足凸组合约束 $p_t^{\text{target}} \in [0, 1]$，直接以 `BCEWithLogitsLoss` 训练。
 
-### 3.3 动作预算分桶与历史对手池
-- PPO 经验池按 20 字节紧凑格式存储，Advantage 按单席位全局归一化，Minibatch 按 `max_actions_per_minibatch = 65,536` 动态装桶，杜绝极端多王局面触发显存尖峰。
-- 自博弈采样采用 80% 最新四席位互博 + 20% 历史快照对手池（快照持久化保存各自校准时的 `prior_tau`）。
+### 3.3 动作预算分桶、永久锚点池与 Mode-3 多风格拟人池
+- PPO 经验池按 20 字节紧凑格式存储，Minibatch 按 `max_actions_per_minibatch = 65,536` 动态装桶，杜绝极端多王局面触发显存尖峰。
+- 历史对手池（[league.py](../fiend/rl/league.py)）拆分为**永久锚点 + 近窗 + Reservoir 蓄水池**，配合双冻结槽位彻底消除跨 Rollout 局中换脑，并对自博弈 / 历史池 / `mode 3` 人类桌三桶各自独立做 Advantage 归一化。
+- 可选 **`mode 3` 单席位多风格拟人池**（[human_pool.py](../fiend/rl/human_pool.py)）：在 GPU 上零循环向量化执行多风格性格偏置（`Bomber / Hoarder / Selfish / SmallFirst` + `HeuristicBot` + 域随机化与激进叫分），让单名现役 `FIEND` 同时训练“1v3 剥削人类对手”与“带非理想人类队友配合”，且 `OracleCritic` 严格只在纯自博弈样本上更新，避免叶子估值漂移。
 
 ---
 
@@ -107,7 +108,7 @@ flowchart LR
   - 当 Top-1 策略概率 $\ge 0.97$ 且未进入残局时自适应跳过搜索；
   - 当候选数 $> 3$ 时，Stage 1 用 `(K=12, W=16, D=4)` 宽扫全候选，淘汰明显劣着后将算力集中到前 3 名决赛候选跑 Stage 2 `(W=64, D=8)`（公共随机数 CRN 显著压低动作间方差），按截断先验融合打分选出最优解（中盘 $\beta = 0.01$、残局求解占比 $\ge 80\%$ 时降为纯平局打破权重 $\beta_{\text{eg}} = 0.002$，先验下限 $p_{\min} = 0.02$ 避免极低先验漏杀被压制）：
     $$\hat{Q}(s, a_k) = \frac{1}{W}\sum_{w=1}^{W} V_{\text{leaf}}\!\left(\text{Rollout}_D(s_w, a_k)\right) + \beta \ln \max\!\left(p_{\min},\; P_\theta(a_k \mid s)\right)$$
-  - 在 RTX 5070 Ti 上，v2 大模型（`6.26M` 参数、`L=64`）全流程搜索单次约 **`52.4~56.1 ms`**（全步均值 **`15.1~15.7 ms`**）。
+  - 在 RTX 5070 Ti 上，v2/v3 大模型（`6.33M` 参数、`L=64`）全流程搜索单次约 **`52.4~60.9 ms`**（全步均值 **`14.9~15.7 ms`**）；此外支持零开销风险/节奏聚合开关（`risk_mode = neutral / cvar / optimistic / adaptive` 与 `tempo_shed_weight`），可在保持高手水准的同时自由切换稳健防炸、搏命激进或顺稳逆搏等棋风。
 
 ### 5.3 C++ 残局精确 Alpha-Beta 求解器（`EndgameSearcher`，可选开关）
 - 当显式启用 `use_endgame_solver=True` 且四家总余牌 $\le 32$ 时，由线程池并发调用 `thread_local EndgameSearcher` 对每个采样世界执行全知明牌两阵营零和精确胜负求解（`+1` 地主必胜 / `-1` 农民必胜 / `0` 触及节点预算回退至神经网络前瞻）。

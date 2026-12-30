@@ -85,7 +85,19 @@ python scripts/train_play.py `
   --standard-bid-prob 0.8 --bidder-ckpt checkpoints/fiend_v2_joint/latest.pt `
   --prior-tau-start 0.0 --prior-tau-end 0.0
 
-# 5) 两级软筛选 Search-to-Policy 蒸馏（分片落盘 + 自动门控两轮 Expert Iteration，自动保留 bidder）
+# 5) Mode-3 多风格人类混编池抗人类强化（65% 自博弈 + 15% 历史池 + 20% 拟人/启发式混编桌，保留 bidder）
+python scripts/train_play.py `
+  --run-name fiend_v3_robust --warmstart checkpoints/fiend_v3_joint/best_joint.pt `
+  --bidder-ckpt checkpoints/fiend_v3_joint/best_joint.pt `
+  --preseed-pool checkpoints/fiend_v3_joint/best_joint.pt,checkpoints/fiend_v2_aux/latest.pt,checkpoints/fiend_v2/latest.pt `
+  --num-envs 512 --num-threads 14 --history-window 64 --history-arch transformer `
+  --history-layers 2 --backbone-dim 768 --num-res-blocks 4 --use-aux-belief --aux-coef 0.25 `
+  --standard-bid-prob 0.80 --selfplay-ratio 0.65 --human-table-ratio 0.20 `
+  --human-pool-v1-ckpt checkpoints/play_v1/best_vs_heuristic.pt `
+  --human-pool-v1-bid-ckpt checkpoints/bid_joint_v2/best_joint.pt `
+  --total-updates 900 --actor-lr 5e-5 --actor-lr-end 1e-5 --prior-tau-start 0.0 --prior-tau-end 0.0
+
+# 6) 两级软筛选 Search-to-Policy 蒸馏（分片落盘 + 自动门控两轮 Expert Iteration，自动保留 bidder）
 python scripts/run_exit_overnight.py `
   --run-prefix fiend_v3_exit --base-ckpt checkpoints/fiend_v3_joint/best_joint.pt `
   --iter1-samples 250000 --iter2-samples 250000 --shard-size 25000
@@ -113,6 +125,10 @@ python scripts/bench_search.py `
 
 # 3) GPU 历史编码器与 Batched4SeatActor 吞吐微基准
 python scripts/bench_v2_perf.py
+
+# 4) 方案 A 拟人混战桌模拟 & 方案 B 多风险偏好搜索大师对照
+python scripts/sim_persona_table.py --num-deals 60 --device cuda
+python scripts/sim_search_styles.py --div-games 12 --table-deals 30 --device cuda
 ```
 
 ---
@@ -120,17 +136,17 @@ python scripts/bench_v2_perf.py
 ## 5. 交互式 CLI 与 X-Ray 透视复盘
 
 ```powershell
-# 1) 人类执 0 号位完整含叫分实战（v3 单文件一体化权重，内置 Aux 信念头 + 连续减半搜索，无需额外 BeliefNet）
+# 1) 人类执 0 号位完整含叫分实战（单文件 v3_robust 旗舰权重，内置网页规则叫分与 Aux 信念头，~15 ms/步）
 python fiend/cli/play.py `
-  --ckpt checkpoints/fiend_v3_joint/best_joint.pt `
+  --ckpt checkpoints/fiend_v3_robust/latest.pt `
   --search --mode standard --seat 0 --xray --device cuda
 
-# 2) 纯 AI 4 席位观战复盘（纯策略直推，可不占 GPU）
-python fiend/cli/play.py --ckpt checkpoints/fiend_v3_joint/best_joint.pt --watch --xray --device cpu
+# 2) 纯 AI 4 席位观战复盘（2ms 裸策略直推，可不占 GPU）
+python fiend/cli/play.py --ckpt checkpoints/fiend_v3_robust/latest.pt --watch --xray --device cpu
 
 # 3) 导入自定义残局 JSON 分析（明牌残局题可加 --endgame 开启 C++ Alpha-Beta 求解）
 python fiend/cli/play.py `
-  --ckpt checkpoints/fiend_v3_joint/best_joint.pt `
+  --ckpt checkpoints/fiend_v3_robust/latest.pt `
   --search --endgame --puzzle examples/endgame_puzzle.json --seat 0 --xray --device cuda
 ```
 

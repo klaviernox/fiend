@@ -25,9 +25,9 @@ cmake --build build
 # 2) 运行单元测试
 pytest
 
-# 3) 启动人机对战（单文件 v3 权重内置网页规则叫分与 Aux 信念头；不传 --ckpt 时回退至启发式 AI）
+# 3) 启动人机对战（单文件 v3_robust 权重内置网页规则叫分与 Aux 信念头；不传 --ckpt 时回退至启发式 AI）
 python fiend/cli/play.py `
-  --ckpt checkpoints/fiend_v3_joint/best_joint.pt `
+  --ckpt checkpoints/fiend_v3_robust/latest.pt `
   --search --mode standard --seat 0 --xray --device cuda
 ```
 
