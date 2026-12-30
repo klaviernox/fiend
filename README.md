@@ -41,6 +41,7 @@ python fiend/cli/play.py `
 | [docs/benchmarks.md](docs/benchmarks.md) | 引擎吞吐、复式 Elo、叫分与推理期搜索消融评测 |
 | [docs/architecture.md](docs/architecture.md) | 系统架构图、特征编码、强化学习算法与搜索引擎设计 |
 | [docs/rules.md](docs/rules.md) | 宁波斗地主形式化规则与边界用例规范 |
+| [docs/live_advisor_api.md](docs/live_advisor_api.md) | 本地常驻实时提示服务（HTTP JSON 协议与截图状态同步） |
 | [docs/action_space_analysis.md](docs/action_space_analysis.md) | 百万局全量动作空间分析报告 |
 
 ---

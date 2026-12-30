@@ -133,6 +133,37 @@ public:
         int bid_val = 1,
         const std::optional<std::array<CardCount, NUM_PLAYERS>>& custom_played = std::nullopt);
 
+    // Initialize an imperfect-information live observer state during Phase::BIDDING.
+    // Only `hands[my_seat]` is real; other hands + bottom are arbitrary conservation-valid placeholders.
+    void setup_live_bidding(
+        int my_seat,
+        const CardCount& my_hand,
+        int first_bidder_idx,
+        const std::array<int8_t, NUM_PLAYERS>& seat_bids,
+        int turns_taken,
+        int cur_highest_bid,
+        int cur_highest_bidder);
+
+    // Initialize an imperfect-information live observer state during Phase::PLAYING.
+    // Only `hands[my_seat]` is real; other seats receive conservation-valid placeholder hands matching
+    // exact `rem_counts[q]`. Full `bids`, `played_cards`, `history`, and pass negative-info are restored
+    // identically to simulated play so `encode_state_feature` and `RolloutBatch` are bit-for-bit exact.
+    void setup_live_playing(
+        int my_seat,
+        const CardCount& my_hand,
+        const std::array<int, NUM_PLAYERS>& rem_counts,
+        const CardCount& pub_bottom,
+        int landlord_idx,
+        int bid_val,
+        const std::array<int8_t, NUM_PLAYERS>& seat_bids,
+        const std::array<CardCount, NUM_PLAYERS>& pub_played,
+        int current_player_idx,
+        const Move& desktop_last_move,
+        int desktop_last_player,
+        int desktop_pass_count,
+        const std::vector<int8_t>& hist_players,
+        const std::vector<Action>& hist_actions);
+
     // Legal bids during Phase::BIDDING (returns 1..4 elements from {0, 1, 2, 3}).
     std::vector<int8_t> legal_bids() const;
 

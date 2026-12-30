@@ -128,6 +128,215 @@ void GameState::setup_custom_playing(
     }
 }
 
+namespace {
+
+inline void update_pass_neg_info(
+    std::array<std::array<uint8_t, GameState::NUM_PASS_CATS>, NUM_PLAYERS>& passed_min_strength,
+    std::array<std::array<uint8_t, GameState::NUM_PASS_CATS>, NUM_PLAYERS>& passed_counts,
+    int8_t p,
+    int8_t landlord,
+    int8_t last_player,
+    const Move& last_move,
+    int passer_cards) noexcept {
+    if (last_move.is_pass() || landlord < 0 || last_player < 0) return;
+    const bool is_enemy = (p == landlord) != (last_player == landlord);
+    const int mt = static_cast<int>(last_move.type);
+    if (!is_enemy || mt < 1 || mt > GameState::NUM_PASS_CATS) return;
+    if (passer_cards < move_card_count(last_move)) return;
+
+    const int cat = mt - 1;
+    int eff_strength = 0;
+    if (last_move.type == MoveType::BOMB) {
+        eff_strength = static_cast<int>(last_move.length);
+    } else if (last_move.type == MoveType::PAIR_STRAIGHT) {
+        const int excess = std::max(0, static_cast<int>(last_move.length) - 3);
+        eff_strength = std::min(14, static_cast<int>(last_move.rank) + 4 * excess);
+    } else if (last_move.type == MoveType::TRIPLE_STRAIGHT ||
+               last_move.type == MoveType::BUTTERFLY) {
+        const int excess = std::max(0, static_cast<int>(last_move.length) - 2);
+        eff_strength = std::min(14, static_cast<int>(last_move.rank) + 6 * excess);
+    } else {
+        eff_strength = static_cast<int>(last_move.rank);
+    }
+    const uint8_t strength = static_cast<uint8_t>(eff_strength);
+    if (strength < passed_min_strength[p][cat]) {
+        passed_min_strength[p][cat] = strength;
+    }
+    if (passed_counts[p][cat] < 255) {
+        ++passed_counts[p][cat];
+    }
+}
+
+}  // namespace
+
+void GameState::setup_live_bidding(
+    int my_seat,
+    const CardCount& my_hand,
+    int first_bidder_idx,
+    const std::array<int8_t, NUM_PLAYERS>& seat_bids,
+    int turns_taken,
+    int cur_highest_bid,
+    int cur_highest_bidder) {
+    phase = Phase::BIDDING;
+    bidding_mode = BiddingMode::STANDARD;
+    first_bidder = static_cast<int8_t>(first_bidder_idx);
+    bids = seat_bids;
+    bidding_turns = static_cast<int8_t>(turns_taken);
+    highest_bid = static_cast<int8_t>(cur_highest_bid);
+    highest_bidder = static_cast<int8_t>(cur_highest_bidder);
+    landlord = -1;
+    current_player = static_cast<int8_t>(my_seat);
+    last_move = Move{};
+    last_player = -1;
+    pass_count = 0;
+    history.clear();
+    done = false;
+    winner_team = WinnerTeam::NONE;
+    winner_player = -1;
+    redeal_count = 0;
+
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        hands[p].fill(0);
+        played_cards[p].fill(0);
+        passed_min_strength[p].fill(255);
+        passed_counts[p].fill(0);
+    }
+    bottom_cards.fill(0);
+    hands[my_seat] = my_hand;
+
+    // Fill conservation-valid placeholder cards into the other 3 hands (25 each) + bottom (8)
+    std::array<int, NUM_RANKS> pool{};
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        pool[r] = std::max(0, static_cast<int>(MAX_COUNTS[r]) - static_cast<int>(my_hand[r]));
+    }
+    int r_cur = 0;
+    auto take_next = [&]() -> int {
+        while (r_cur < NUM_RANKS && pool[r_cur] <= 0) ++r_cur;
+        if (r_cur >= NUM_RANKS) return -1;
+        --pool[r_cur];
+        return r_cur;
+    };
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        if (p == my_seat) continue;
+        for (int k = 0; k < HAND_INIT_SIZE; ++k) {
+            int r = take_next();
+            if (r >= 0) ++hands[p][r];
+        }
+    }
+    for (int k = 0; k < BOTTOM_SIZE; ++k) {
+        int r = take_next();
+        if (r >= 0) ++bottom_cards[r];
+    }
+}
+
+void GameState::setup_live_playing(
+    int my_seat,
+    const CardCount& my_hand,
+    const std::array<int, NUM_PLAYERS>& rem_counts,
+    const CardCount& pub_bottom,
+    int landlord_idx,
+    int bid_val,
+    const std::array<int8_t, NUM_PLAYERS>& seat_bids,
+    const std::array<CardCount, NUM_PLAYERS>& pub_played,
+    int current_player_idx,
+    const Move& desktop_last_move,
+    int desktop_last_player,
+    int desktop_pass_count,
+    const std::vector<int8_t>& hist_players,
+    const std::vector<Action>& hist_actions) {
+    phase = Phase::PLAYING;
+    bidding_mode = BiddingMode::STANDARD;
+    bottom_cards = pub_bottom;
+    landlord = static_cast<int8_t>(landlord_idx);
+    highest_bid = static_cast<int8_t>(std::max(1, bid_val));
+    highest_bidder = static_cast<int8_t>(landlord_idx);
+    first_bidder = static_cast<int8_t>(landlord_idx);
+    bidding_turns = NUM_PLAYERS;
+    bids = seat_bids;
+    played_cards = pub_played;
+    current_player = static_cast<int8_t>(current_player_idx);
+    last_move = desktop_last_move;
+    last_player = static_cast<int8_t>(desktop_last_player);
+    pass_count = static_cast<int8_t>(desktop_pass_count);
+    done = false;
+    winner_team = WinnerTeam::NONE;
+    winner_player = -1;
+    redeal_count = 0;
+
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        hands[p].fill(0);
+        passed_min_strength[p].fill(255);
+        passed_counts[p].fill(0);
+    }
+    hands[my_seat] = my_hand;
+
+    // Reconstruct conservation-valid placeholder hands for the 3 unknown seats matching exact rem_counts[q]
+    std::array<int, NUM_RANKS> unseen{};
+    for (int r = 0; r < NUM_RANKS; ++r) {
+        int seen = static_cast<int>(my_hand[r]);
+        for (int p = 0; p < NUM_PLAYERS; ++p) seen += static_cast<int>(pub_played[p][r]);
+        unseen[r] = std::max(0, static_cast<int>(MAX_COUNTS[r]) - seen);
+    }
+    std::array<int, NUM_PLAYERS> need = rem_counts;
+    need[my_seat] = 0;
+
+    // Place still-unplayed public bottom cards into landlord's placeholder hand first (if landlord != my_seat)
+    if (landlord_idx >= 0 && landlord_idx != my_seat) {
+        for (int r = 0; r < NUM_RANKS && need[landlord_idx] > 0; ++r) {
+            int known_ll = std::max(0, static_cast<int>(pub_bottom[r]) - static_cast<int>(pub_played[landlord_idx][r]));
+            int take = std::min({known_ll, unseen[r], need[landlord_idx]});
+            if (take > 0) {
+                hands[landlord_idx][r] = static_cast<uint8_t>(hands[landlord_idx][r] + take);
+                unseen[r] -= take;
+                need[landlord_idx] -= take;
+            }
+        }
+    }
+    int r_cur = 0;
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        if (p == my_seat) continue;
+        while (need[p] > 0) {
+            while (r_cur < NUM_RANKS && unseen[r_cur] <= 0) ++r_cur;
+            if (r_cur >= NUM_RANKS) break;
+            int take = std::min(unseen[r_cur], need[p]);
+            hands[p][r_cur] = static_cast<uint8_t>(hands[p][r_cur] + take);
+            unseen[r_cur] -= take;
+            need[p] -= take;
+        }
+    }
+
+    // Restore full history and replay pass negative-info identically to step_play
+    const size_t h_len = std::min(hist_players.size(), hist_actions.size());
+    history.clear();
+    history.reserve(h_len);
+    std::array<int, NUM_PLAYERS> sim_rem{};
+    for (int p = 0; p < NUM_PLAYERS; ++p) {
+        sim_rem[p] = (p == landlord_idx) ? (HAND_INIT_SIZE + BOTTOM_SIZE) : HAND_INIT_SIZE;
+    }
+    Move sim_last{};
+    int8_t sim_last_p = -1;
+    int sim_passes = 0;
+    for (size_t i = 0; i < h_len; ++i) {
+        const int8_t hp = hist_players[i];
+        const Action& ha = hist_actions[i];
+        history.push_back(HistoryEntry{hp, ha});
+        if (ha.logic.is_pass()) {
+            update_pass_neg_info(passed_min_strength, passed_counts, hp, landlord, sim_last_p, sim_last, sim_rem[hp]);
+            ++sim_passes;
+            if (sim_passes == NUM_PLAYERS - 1) {
+                sim_last = Move{};
+                sim_last_p = -1;
+                sim_passes = 0;
+            }
+        } else {
+            sim_rem[hp] = std::max(0, sim_rem[hp] - static_cast<int>(ha.total));
+            sim_last = ha.logic;
+            sim_last_p = hp;
+            sim_passes = 0;
+        }
+    }
+}
+
 void GameState::deal_cards(Rng& rng, int first_bidder_override) {
     // Build 108-card deck
     std::array<uint8_t, DECK_SIZE> deck{};
@@ -288,36 +497,9 @@ bool GameState::step_play(const Action& action, bool validate) {
     history.push_back(HistoryEntry{p, action});
 
     if (action.logic.is_pass()) {
-        if (!last_move.is_pass() && landlord >= 0 && last_player >= 0) {
-            // Only record negative pass info against opposing team (ignore peasant teammate tactical passes)
-            // and only when the passing player actually holds enough cards to match the move size.
-            const bool is_enemy = (p == landlord) != (last_player == landlord);
-            const int mt = static_cast<int>(last_move.type);
-            if (is_enemy && mt >= 1 && mt <= NUM_PASS_CATS &&
-                total_cards(hands[p]) >= move_card_count(last_move)) {
-                const int cat = mt - 1;
-                int eff_strength = 0;
-                if (last_move.type == MoveType::BOMB) {
-                    eff_strength = static_cast<int>(last_move.length);
-                } else if (last_move.type == MoveType::PAIR_STRAIGHT) {
-                    const int excess = std::max(0, static_cast<int>(last_move.length) - 3);
-                    eff_strength = std::min(14, static_cast<int>(last_move.rank) + 4 * excess);
-                } else if (last_move.type == MoveType::TRIPLE_STRAIGHT ||
-                           last_move.type == MoveType::BUTTERFLY) {
-                    const int excess = std::max(0, static_cast<int>(last_move.length) - 2);
-                    eff_strength = std::min(14, static_cast<int>(last_move.rank) + 6 * excess);
-                } else {
-                    eff_strength = static_cast<int>(last_move.rank);
-                }
-                const uint8_t strength = static_cast<uint8_t>(eff_strength);
-                if (strength < passed_min_strength[p][cat]) {
-                    passed_min_strength[p][cat] = strength;
-                }
-                if (passed_counts[p][cat] < 255) {
-                    ++passed_counts[p][cat];
-                }
-            }
-        }
+        update_pass_neg_info(
+            passed_min_strength, passed_counts, p, landlord, last_player, last_move, total_cards(hands[p])
+        );
         ++pass_count;
         if (pass_count == NUM_PLAYERS - 1) {
             last_move = Move{};

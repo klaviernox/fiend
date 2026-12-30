@@ -15,7 +15,6 @@ from fiend import (
     encode_state_feature,
 )
 from fiend.bots.heuristic_bot import HeuristicBot
-from fiend.cli.play import format_hand, format_move
 from fiend.models.actor import SeatActor
 from fiend.models.bidder import BiddingNet, HeuristicBidder
 from fiend.models.critic import OracleCritic
@@ -339,6 +338,8 @@ class StylizedTableAgent(TableAgent):
         base_top = int(np.argmax(base_logits))
         note = ""
         if chosen != base_top:
+            from fiend.cli.play import format_move
+
             note = f" [性格偏置:{self.name} 原={format_move(legal_actions[base_top].logic)}->改={format_move(legal_actions[chosen].logic)}]"
         return chosen, note
 
@@ -387,6 +388,8 @@ class SearchTableAgent(TableAgent):
             greedy_c = max(res.candidates, key=lambda x: x[1])
             best_c = res.candidates[0]
             if best_c[0] != greedy_c[0]:
+                from fiend.cli.play import format_move
+
                 note = (
                     f" [Search改判! 贪婪={format_move(legal_actions[greedy_c[0]].logic)}"
                     f"(p={greedy_c[1]:.2f},EV={greedy_c[2]:.2f}) -> "

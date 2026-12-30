@@ -268,6 +268,29 @@ NB_MODULE(_fiend_cpp, m) {
              nb::arg("pass_count") = 0,
              nb::arg("bid_val") = 1,
              nb::arg("played_cards") = std::nullopt)
+        .def("setup_live_bidding", &fiend::GameState::setup_live_bidding,
+             nb::arg("my_seat"),
+             nb::arg("my_hand"),
+             nb::arg("first_bidder"),
+             nb::arg("bids"),
+             nb::arg("bidding_turns"),
+             nb::arg("highest_bid"),
+             nb::arg("highest_bidder"))
+        .def("setup_live_playing", &fiend::GameState::setup_live_playing,
+             nb::arg("my_seat"),
+             nb::arg("my_hand"),
+             nb::arg("rem_counts"),
+             nb::arg("bottom_cards"),
+             nb::arg("landlord"),
+             nb::arg("bid_val"),
+             nb::arg("bids"),
+             nb::arg("played_cards"),
+             nb::arg("current_player"),
+             nb::arg("last_move"),
+             nb::arg("last_player"),
+             nb::arg("pass_count"),
+             nb::arg("hist_players"),
+             nb::arg("hist_actions"))
         .def("legal_bids", &fiend::GameState::legal_bids)
         .def("step_bid", &fiend::GameState::step_bid, nb::arg("bid"))
         .def("legal_actions", [](const fiend::GameState& st, int max_voluntary_wild) {
