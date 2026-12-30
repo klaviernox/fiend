@@ -47,6 +47,12 @@ class BeliefSearchConfig:
     endgame_max_vol_wild: int = 1       # Voluntary wild cutoff inside endgame solver
     use_actor_aux_belief: bool = True   # Reuse SeatActor's built-in aux_own_head when no external BeliefNet is passed
     use_bomb_clustering: bool = True    # Pass calibrated bomb_probs [3, 13] into C++ RolloutBatch to preserve hidden bombs
+    # Optional Scheme-B search risk/tempo preferences over the W sampled worlds (all default to neutral)
+    risk_mode: str = "neutral"          # "neutral" | "cvar" (worst-q) | "optimistic" (best-q) | "adaptive" (lead=cvar, behind=opt)
+    risk_alpha: float = 0.25            # Tail quantile fraction for cvar / optimistic / adaptive
+    risk_weight: float = 0.50           # Blend weight on tail statistic vs mean when risk_mode != "neutral"
+    tempo_shed_weight: float = 0.0      # Optional score bonus per 10 cards shed (non-PASS)
+    tempo_pass_penalty: float = 0.0     # Optional score penalty on PASS
     history_window: int = 64
     num_threads: int = 12
     use_bf16: bool = True
@@ -202,7 +208,7 @@ class BeliefSearchEngine:
         if endgame_outcomes is not None and np.all(endgame_outcomes != 0):
             ll_wins = (endgame_outcomes == 1).astype(np.float32)
             root_probs = ll_wins if acting_is_ll else (1.0 - ll_wins)
-            return root_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
+            return self._aggregate_world_probs(root_probs.reshape(K, W), candidate_actions), used_endgame, solved_frac
 
         # Otherwise run batched GPU SeatActor rollout for `D` plies
         # Phase-2 optimization: single contiguous H2D upload per ply, fused 4-seat Batched4SeatActor
@@ -280,7 +286,49 @@ class BeliefSearchEngine:
             same_team = leaf_is_ll == acting_is_ll
             root_win_probs[leaf_idx] = np.where(same_team, p_leaf, 1.0 - p_leaf)
 
-        return root_win_probs.reshape(K, W).mean(axis=1), used_endgame, solved_frac
+        return self._aggregate_world_probs(root_win_probs.reshape(K, W), candidate_actions), used_endgame, solved_frac
+
+    def _aggregate_world_probs(
+        self, probs_kw: np.ndarray, candidate_actions: List[Action]
+    ) -> np.ndarray:
+        """Aggregate [K, W] per-world win probabilities using configured risk/tempo objective."""
+        cfg = self.cfg
+        means = probs_kw.mean(axis=1).astype(np.float32)
+        mode = (cfg.risk_mode or "neutral").lower()
+        scores = means.copy()
+
+        if mode != "neutral" and probs_kw.shape[1] >= 2 and cfg.risk_weight > 0.0:
+            W = probs_kw.shape[1]
+            tail_n = max(1, int(round(W * float(np.clip(cfg.risk_alpha, 0.05, 0.5)))))
+            sorted_p = np.sort(probs_kw, axis=1)
+            cvar_low = sorted_p[:, :tail_n].mean(axis=1).astype(np.float32)
+            top_high = sorted_p[:, -tail_n:].mean(axis=1).astype(np.float32)
+            w = float(np.clip(cfg.risk_weight, 0.0, 1.0))
+
+            if mode == "cvar":
+                scores = (1.0 - w) * means + w * cvar_low
+            elif mode == "optimistic":
+                scores = (1.0 - w) * means + w * top_high
+            elif mode == "adaptive":
+                # Lead -> play safe (CVaR防暗炸); behind -> seek upside (Optimistic搏杀翻盘)
+                state_wr = float(means.max())
+                if state_wr >= 0.55:
+                    eff_w = w * min(1.0, (state_wr - 0.55) / 0.25 + 0.35)
+                    scores = (1.0 - eff_w) * means + eff_w * cvar_low
+                elif state_wr <= 0.45:
+                    eff_w = w * min(1.0, (0.45 - state_wr) / 0.25 + 0.35)
+                    scores = (1.0 - eff_w) * means + eff_w * top_high
+
+        if cfg.tempo_shed_weight != 0.0 or cfg.tempo_pass_penalty != 0.0:
+            adj = np.zeros_like(scores)
+            for k, a in enumerate(candidate_actions):
+                if a.logic.is_pass():
+                    adj[k] -= float(cfg.tempo_pass_penalty)
+                else:
+                    adj[k] += float(cfg.tempo_shed_weight) * (float(a.total) / 10.0)
+            scores = scores + adj
+
+        return scores
 
     def _combine_score(self, ev: float, prior_prob: float, solved_frac: float) -> float:
         """Combine search EV with bounded log-prior tie-breaker.

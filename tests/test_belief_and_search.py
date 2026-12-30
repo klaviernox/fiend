@@ -519,3 +519,109 @@ def test_default_endgame_solver_disabled():
     from fiend.rl.distill import DistillCollectConfig
     assert BeliefSearchConfig().use_endgame_solver is False
     assert DistillCollectConfig().use_endgame_solver is False
+
+
+def test_scheme_b_risk_and_tempo_world_aggregation():
+    from fiend import Action, Move, MoveType
+
+    actors = [SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1) for _ in range(4)]
+    critic = OracleCritic(hist_dim=32, backbone_dim=64, num_res_blocks=1)
+
+    # Candidate 0: high-variance risky move (mean=0.60, worst 25%=0.10, best 25%=0.95)
+    # Candidate 1: steady safe move        (mean=0.58, worst 25%=0.52, best 25%=0.64)
+    w_risky = np.array([0.10, 0.10, 0.65, 0.65, 0.70, 0.70, 0.95, 0.95], dtype=np.float32)  # mean=0.60
+    w_safe  = np.array([0.52, 0.52, 0.58, 0.58, 0.58, 0.58, 0.64, 0.64], dtype=np.float32)  # mean=0.58
+    probs_lead = np.stack([w_risky, w_safe], axis=0)
+
+    # Behind scenario (means <= 0.45): risky move has higher upside (best 25%=0.80 vs 0.44)
+    b_risky = np.array([0.00, 0.00, 0.30, 0.30, 0.40, 0.40, 0.80, 0.80], dtype=np.float32)  # mean=0.375
+    b_safe  = np.array([0.34, 0.34, 0.39, 0.39, 0.39, 0.39, 0.44, 0.44], dtype=np.float32)  # mean=0.390
+    probs_behind = np.stack([b_risky, b_safe], axis=0)
+
+    st = GameState()
+    st.reset(7, BiddingMode.RANDOM)
+    acts = st.legal_actions()[:2]
+
+    eng_n = BeliefSearchEngine(actors, critic, cfg=BeliefSearchConfig(risk_mode="neutral", use_bf16=False), device="cpu")
+    eng_c = BeliefSearchEngine(actors, critic, cfg=BeliefSearchConfig(risk_mode="cvar", risk_alpha=0.25, risk_weight=0.55, use_bf16=False), device="cpu")
+    eng_o = BeliefSearchEngine(actors, critic, cfg=BeliefSearchConfig(risk_mode="optimistic", risk_alpha=0.25, risk_weight=0.55, use_bf16=False), device="cpu")
+    eng_a = BeliefSearchEngine(actors, critic, cfg=BeliefSearchConfig(risk_mode="adaptive", risk_alpha=0.25, risk_weight=0.55, use_bf16=False), device="cpu")
+
+    # Neutral picks higher mean (0 on lead, 1 on behind)
+    assert int(np.argmax(eng_n._aggregate_world_probs(probs_lead, acts))) == 0
+    assert int(np.argmax(eng_n._aggregate_world_probs(probs_behind, acts))) == 1
+    # CVaR picks steady safe move (1) on lead
+    assert int(np.argmax(eng_c._aggregate_world_probs(probs_lead, acts))) == 1
+    # Optimistic picks high-upside move (0) on behind
+    assert int(np.argmax(eng_o._aggregate_world_probs(probs_behind, acts))) == 0
+    # Adaptive switches automatically: safe (1) when leading, risky (0) when behind!
+    assert int(np.argmax(eng_a._aggregate_world_probs(probs_lead, acts))) == 1
+    assert int(np.argmax(eng_a._aggregate_world_probs(probs_behind, acts))) == 0
+
+    # Tempo mode prefers shedding more cards over PASS when world means tie
+    eng_t = BeliefSearchEngine(
+        actors, critic,
+        cfg=BeliefSearchConfig(risk_mode="neutral", tempo_shed_weight=0.04, tempo_pass_penalty=0.02, use_bf16=False),
+        device="cpu",
+    )
+    st.step_play(acts[0], validate=False)
+    follow_acts = st.legal_actions()
+    if len(follow_acts) >= 2 and follow_acts[0].logic.is_pass():
+        tied = np.full((2, 8), 0.50, dtype=np.float32)
+        sc_t = eng_t._aggregate_world_probs(tied, follow_acts[:2])
+        assert sc_t[1] > sc_t[0]
+
+
+def test_scheme_a_stylized_persona_biases_and_guardrail():
+    from fiend import MoveType
+    from fiend.bots import BUILTIN_PERSONAS, HeuristicTableAgent, StylizedTableAgent, compute_persona_logit_bias
+
+    # 1. Verify Bomber vs Hoarder bias signs on an early-game hand with a 4-bomb
+    st = GameState()
+    st.reset(101, BiddingMode.RANDOM)
+    # Force a bomb into current player's hand via custom playing state with >40 total cards
+    h = [[0] * 15 for _ in range(4)]
+    h[0][0] = 4   # 4x 3 (bomb)
+    h[0][1] = 2   # pair 4
+    h[0][2] = 6
+    h[1][3] = 8
+    h[1][4] = 4
+    h[2][5] = 8
+    h[2][6] = 4
+    h[3][7] = 8
+    h[3][8] = 4
+    st.setup_custom_playing(h, [0] * 15, landlord=0, current_player=0)
+    acts = st.legal_actions()
+    bomb_idx = next(i for i, a in enumerate(acts) if a.logic.type == MoveType.BOMB)
+    b_bomber = compute_persona_logit_bias(st, acts, BUILTIN_PERSONAS["Bomber"])
+    b_hoarder = compute_persona_logit_bias(st, acts, BUILTIN_PERSONAS["Hoarder"])
+    assert b_bomber[bomb_idx] > 1.5
+    assert b_hoarder[bomb_idx] < -1.5
+
+    # 2. Verify 1-move-win guardrail: even Hoarder with heavy negative bomb bias wins immediately with 4-bomb!
+    actors = [SeatActor(hist_dim=32, backbone_dim=64, embed_dim=32, num_res_blocks=1) for _ in range(4)]
+    hoarder_ag = StylizedTableAgent(actors, None, BUILTIN_PERSONAS["Hoarder"], history_window=64, device="cpu", use_bf16=False)
+    st_win = GameState()
+    hw = [[0] * 15 for _ in range(4)]
+    hw[0][5] = 4  # only 4x 8 left -> 1-move win!
+    hw[1][1] = 4
+    hw[2][2] = 4
+    hw[3][3] = 4
+    st_win.setup_custom_playing(hw, [0] * 15, landlord=0, current_player=0)
+    win_acts = st_win.legal_actions()
+    rng = np.random.default_rng(0)
+    chosen, _ = hoarder_ag.select_play(st_win, win_acts, rng)
+    assert win_acts[chosen].total == 4
+
+    # 3. End-to-end 4-seat mixed table smoke test (1 StylizedTableAgent + 3 HeuristicTableAgents)
+    agents = [hoarder_ag, HeuristicTableAgent(), HeuristicTableAgent(), HeuristicTableAgent()]
+    st_g = GameState()
+    st_g.reset(2026, BiddingMode.STANDARD)
+    while st_g.phase == Phase.BIDDING:
+        b = agents[int(st_g.current_player)].select_bid(st_g, rng)
+        assert st_g.step_bid(b)
+    while not st_g.done:
+        la = st_g.legal_actions(4)
+        idx, _ = agents[int(st_g.current_player)].select_play(st_g, la, rng)
+        assert st_g.step_play(la[idx], validate=True)
+    assert st_g.check_card_conservation() and sum(st_g.rewards()) == 0
