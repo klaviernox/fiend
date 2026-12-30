@@ -319,7 +319,7 @@ class HumanStylePool:
                 continue
 
             bf_t = torch.from_numpy(obs["bid_feats"][k_envs]).to(self.device, non_blocking=True)
-            mk_t = torch.from_numpy(obs["legal_bid_masks"][k_envs]).to(self.device, non_blocking=True)
+            mk_t = torch.from_numpy(obs["legal_bid_masks"][k_envs]).to(self.device, dtype=torch.bool, non_blocking=True)
             bb_t = torch.from_numpy(self.seat_bid_bias[k_envs, k_p]).to(self.device, non_blocking=True)
             bt_t = torch.from_numpy(self.seat_bid_temp[k_envs, k_p]).to(self.device, non_blocking=True)
 
