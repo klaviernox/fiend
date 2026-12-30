@@ -325,3 +325,54 @@ def test_cosine_lr_and_entropy_schedule():
         assert alr_end == pytest.approx(5e-5)
         assert clr_end == pytest.approx(1e-4)
         assert ent_end == pytest.approx(0.003)
+
+
+def test_mode3_human_style_mixed_table_ppo():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = PPOConfig(
+            num_envs=16,
+            num_threads=4,
+            history_window=24,
+            standard_bid_prob=0.80,
+            steps_per_seat=128,
+            actor_epochs=1,
+            critic_epochs=1,
+            max_steps_per_minibatch=64,
+            max_actions_per_minibatch=8192,
+            critic_batch_size=64,
+            selfplay_ratio=0.50,
+            human_table_ratio=0.25,
+            human_table_adv_weight=0.75,
+            human_pool_heuristic_prob=0.25,
+            pool_add_interval_updates=1,
+            hist_dim=32,
+            backbone_dim=64,
+            embed_dim=32,
+            num_res_blocks=1,
+            use_aux_belief=True,
+            aux_coef=0.25,
+            device=device,
+            use_bf16=(device == "cuda"),
+            checkpoint_dir=f"{tmpdir}/pool",
+            log_dir=f"{tmpdir}/runs",
+        )
+        trainer = CTDEPPOTrainer(cfg)
+        assert trainer.human_pool is not None
+
+        # Run 2 updates so both mode 0 (selfplay), mode 1/2 (hist pool), and mode 3 (human table) execute
+        tau1, rm1 = trainer.collect_rollout()
+        # Mode 3 envs must be present and recorded in match_modes == 3 while is_selfplay == False
+        has_m3 = any(bool(np.any(b.match_modes == 3)) for b in trainer.buffers)
+        assert has_m3, "Expected mode-3 human-table transitions in buffers"
+        for b in trainer.buffers:
+            if len(b) > 0:
+                assert np.all(b.is_selfplay == (b.match_modes == 0))
+        um1 = trainer.update(tau1)
+        assert np.isfinite(um1["critic/bce_loss"])
+        assert np.isfinite(um1["aux/nll_gain"])
+
+        tau2, rm2 = trainer.collect_rollout()
+        um2 = trainer.update(tau2)
+        assert np.isfinite(um2["critic/bce_loss"])
+        assert "train/human_table_episodes" in rm2 or "train/human_table_episodes" in rm1

@@ -56,6 +56,7 @@ class SeatRolloutBuffer:
         self._lp_chunks: List[np.ndarray] = []
         self._val_chunks: List[np.ndarray] = []
         self._selfplay_chunks: List[np.ndarray] = []
+        self._mode_chunks: List[np.ndarray] = []
 
         self._raw_act_chunks: List[np.ndarray] = []
         self._local_gid_chunks: List[np.ndarray] = []
@@ -77,6 +78,7 @@ class SeatRolloutBuffer:
         self.old_log_probs: np.ndarray = np.empty((0,), dtype=np.float32)
         self.value_probs: np.ndarray = np.empty((0,), dtype=np.float32)
         self.is_selfplay: np.ndarray = np.empty((0,), dtype=bool)
+        self.match_modes: np.ndarray = np.empty((0,), dtype=np.int8)
         self.raw_actions: np.ndarray = np.empty((0, ACTION_BYTES), dtype=np.uint8)
         self.local_group_ids: np.ndarray = np.empty((0,), dtype=np.int32)
         self.action_group_counts: np.ndarray = np.empty((0,), dtype=np.int32)
@@ -98,6 +100,7 @@ class SeatRolloutBuffer:
         old_log_probs: np.ndarray,
         value_probs: np.ndarray,
         is_selfplay: np.ndarray,
+        match_modes: Optional[np.ndarray] = None,
     ) -> int:
         m = len(env_indices)
         base_idx = self._count
@@ -113,6 +116,8 @@ class SeatRolloutBuffer:
         self._lp_chunks.append(old_log_probs.astype(np.float32, copy=True))
         self._val_chunks.append(value_probs.astype(np.float32, copy=True))
         self._selfplay_chunks.append(is_selfplay.astype(bool, copy=True))
+        mm = np.where(is_selfplay, 0, 1).astype(np.int8) if match_modes is None else match_modes.astype(np.int8, copy=True)
+        self._mode_chunks.append(mm)
 
         offsets = obs["offsets"]
         raw_acts = obs["raw_actions"]
@@ -159,6 +164,7 @@ class SeatRolloutBuffer:
         self.old_log_probs = np.concatenate(self._lp_chunks, axis=0)
         self.value_probs = np.concatenate(self._val_chunks, axis=0)
         self.is_selfplay = np.concatenate(self._selfplay_chunks, axis=0)
+        self.match_modes = np.concatenate(self._mode_chunks, axis=0)
 
         self.raw_actions = np.concatenate(self._raw_act_chunks, axis=0)
         self.local_group_ids = np.concatenate(self._local_gid_chunks, axis=0)

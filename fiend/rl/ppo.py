@@ -16,6 +16,7 @@ from fiend.models.actor import SeatActor
 from fiend.models.bidder import BiddingNet, HeuristicBidder
 from fiend.models.critic import OracleCritic
 from fiend.rl.buffer import GlobalEpisodeGAETracker, SeatRolloutBuffer
+from fiend.rl.human_pool import HumanStylePool
 from fiend.rl.league import HistoricalOpponentPool
 from fiend.rl.ragged import (
     normalized_logical_marginal_entropy,
@@ -66,8 +67,13 @@ class PPOConfig:
     prior_tau_end: float = 0.0
     prior_tau_anneal_steps: int = 2_000_000
 
-    # Historical Opponent Pool (80% latest self-play / 20% frozen snapshot)
+    # Historical Opponent Pool + Optional Mode-3 Stylized Human Mixed Table
     selfplay_ratio: float = 0.80
+    human_table_ratio: float = 0.0
+    human_table_adv_weight: float = 0.75
+    human_pool_v1_ckpt: Optional[str] = None
+    human_pool_v1_bid_ckpt: Optional[str] = None
+    human_pool_heuristic_prob: float = 0.20
     pool_max_size: int = 20
     pool_add_interval_updates: int = 10
 
@@ -180,8 +186,25 @@ class CTDEPPOTrainer:
             checkpoint_dir=cfg.checkpoint_dir,
             seed=cfg.seed + 999,
         )
+        self.human_pool: Optional[HumanStylePool] = None
+        if cfg.human_table_ratio > 0.0:
+            self.human_pool = HumanStylePool(
+                num_envs=cfg.num_envs,
+                base_actors=self.actors,
+                base_bidder=self.bidder_net,
+                device=self.device,
+                use_bf16=self.use_bf16,
+                v1_play_ckpt=cfg.human_pool_v1_ckpt,
+                v1_bid_ckpt=cfg.human_pool_v1_bid_ckpt,
+                heuristic_seat_prob=cfg.human_pool_heuristic_prob,
+                seed=cfg.seed + 7777,
+            )
 
-        # Match mode per env: 0 = pure self-play, 1 = Latest LL vs Frozen Peasants, 2 = Frozen LL vs Latest Peasants
+        # Match mode per env:
+        #   0 = pure self-play
+        #   1 = Latest LL vs Frozen Peasants
+        #   2 = Frozen LL vs Latest Peasants
+        #   3 = Single-Seat Human-Like Mixed Table (1 latest FIEND + 3 stylized/heuristic players)
         # Modes & frozen slots only switch at episode boundaries (zero mid-episode opponent swap!)
         self.env_match_mode = np.zeros(cfg.num_envs, dtype=np.int8)
         self.target_match_mode = np.zeros(cfg.num_envs, dtype=np.int8)
@@ -225,53 +248,71 @@ class CTDEPPOTrainer:
         return cur_a_lr, cur_c_lr, cur_ent
 
     def _assign_rollout_match_modes(self) -> Tuple[Optional[int], float]:
-        """Prepare 80% pure self-play / 20% frozen historical snapshot without mid-episode brain swaps."""
-        if len(self.pool) == 0 or self.cfg.selfplay_ratio >= 1.0:
-            self.target_match_mode.fill(0)
-            idle = self.obs["history_lens"] == 0
-            self.env_match_mode[idle] = 0
-            self.env_frozen_slot[idle] = 0
-            return None, 0.0
+        """Prepare self-play / historical pool / mode-3 human-table split without mid-episode brain swaps."""
+        B = self.cfg.num_envs
+        n_human = int(round(B * self.cfg.human_table_ratio)) if self.human_pool is not None else 0
+        n_human = max(0, min(B - 1, n_human))
+        n_non_human = B - n_human
 
-        # Preserve current frozen snapshot in frozen_actors_prev for any carry-over mid-episode pool games
-        mid_pool = (self.env_match_mode != 0) & (self.obs["history_lens"] > 0)
-        if self._has_cur_pool_snap and np.any(mid_pool):
-            for dst, src in zip(self.frozen_actors_prev, self.frozen_actors):
-                dst.load_state_dict(src.state_dict())
-                dst.eval()
-            self._prev_pool_snap_tau = self._cur_pool_snap_tau
-            self.env_frozen_slot[mid_pool] = 1
+        snap_step: Optional[int] = None
+        snap_tau: float = 0.0
 
-        sampled = self.pool.sample_into(self.frozen_actors)
-        if sampled is None:
-            self.target_match_mode.fill(0)
-            return None, 0.0
-        snap_step, snap_tau = sampled
-        self._cur_pool_snap_tau = snap_tau
-        self._has_cur_pool_snap = True
+        has_hist = (len(self.pool) > 0) and (self.cfg.selfplay_ratio + self.cfg.human_table_ratio < 0.999)
+        if has_hist:
+            # Preserve current frozen snapshot in frozen_actors_prev for carry-over mid-episode mode 1/2 games
+            mid_pool = ((self.env_match_mode == 1) | (self.env_match_mode == 2)) & (self.obs["history_lens"] > 0)
+            if self._has_cur_pool_snap and np.any(mid_pool):
+                for dst, src in zip(self.frozen_actors_prev, self.frozen_actors):
+                    dst.load_state_dict(src.state_dict())
+                    dst.eval()
+                self._prev_pool_snap_tau = self._cur_pool_snap_tau
+                self.env_frozen_slot[mid_pool] = 1
 
-        n_selfplay = int(round(self.cfg.num_envs * self.cfg.selfplay_ratio))
-        n_pool = self.cfg.num_envs - n_selfplay
-        self.target_match_mode[:n_selfplay] = 0
-        if n_pool > 0:
-            half = n_pool // 2
-            self.target_match_mode[n_selfplay : n_selfplay + half] = 1
-            self.target_match_mode[n_selfplay + half :] = 2
+            sampled = self.pool.sample_into(self.frozen_actors)
+            if sampled is not None:
+                snap_step, snap_tau = sampled
+                self._cur_pool_snap_tau = snap_tau
+                self._has_cur_pool_snap = True
+            else:
+                has_hist = False
+
+        if has_hist:
+            n_selfplay = min(n_non_human, int(round(B * self.cfg.selfplay_ratio)))
+            n_pool = n_non_human - n_selfplay
+            self.target_match_mode[:n_selfplay] = 0
+            if n_pool > 0:
+                half = n_pool // 2
+                self.target_match_mode[n_selfplay : n_selfplay + half] = 1
+                self.target_match_mode[n_selfplay + half : n_non_human] = 2
+        else:
+            self.target_match_mode[:n_non_human] = 0
+
+        if n_human > 0:
+            self.target_match_mode[n_non_human:] = 3
 
         # Only apply target modes to episodes that haven't started playing yet (history_len == 0)
         idle = self.obs["history_lens"] == 0
         self.env_match_mode[idle] = self.target_match_mode[idle]
         self.env_frozen_slot[idle] = 0
+        if self.human_pool is not None:
+            idle_m3 = np.flatnonzero(idle & (self.env_match_mode == 3))
+            if len(idle_m3) > 0:
+                self.human_pool.reset_envs(idle_m3)
         return snap_step, snap_tau
 
-    def _is_env_seat_trainable(self, match_modes: np.ndarray, rel_seats: np.ndarray) -> np.ndarray:
+    def _is_env_seat_trainable(
+        self, match_modes: np.ndarray, rel_seats: np.ndarray, cur_players: np.ndarray
+    ) -> np.ndarray:
         """True if the acting seat in each env is controlled by the latest (trainable) policy."""
         is_ll = rel_seats == 0
-        return (
+        mask = (
             (match_modes == 0)
             | ((match_modes == 1) & is_ll)
             | ((match_modes == 2) & (~is_ll))
         )
+        if self.human_pool is not None:
+            mask = mask | ((match_modes == 3) & (cur_players == self.human_pool.hero_abs_seat))
+        return mask
 
     @torch.no_grad()
     def collect_rollout(self) -> Tuple[float, Dict[str, float]]:
@@ -293,6 +334,12 @@ class CTDEPPOTrainer:
         rollout_forced_steps = 0
         ep_finished = 0
         ep_ll_wins = 0
+        ht_finished = 0
+        ht_ll_finished = 0
+        ht_ll_wins = 0
+        ht_p_finished = 0
+        ht_p_wins = 0
+        ht_score_sum = 0.0
         max_acts_seen = 0
 
         # Wildcard diagnostics for W >= 2 free-play trainable turns
@@ -314,7 +361,8 @@ class CTDEPPOTrainer:
             is_playing = phases == int(Phase.PLAYING)
             bid_envs = np.flatnonzero(phases == int(Phase.BIDDING))
             rel_seats = obs["relative_seats"]
-            trainable_mask = self._is_env_seat_trainable(self.env_match_mode, rel_seats)
+            cur_players = obs["current_players"]
+            trainable_mask = self._is_env_seat_trainable(self.env_match_mode, rel_seats, cur_players)
             is_selfplay_env = self.env_match_mode == 0
 
             # Track max actions in any playing env
@@ -329,16 +377,28 @@ class CTDEPPOTrainer:
             # Queue Bidding + Critic + all 4 Trainable Actors + all 4 Frozen Actors onto GPU stream
             with amp_ctx:
                 if len(bid_envs) > 0:
-                    if self.bidder_net is not None:
-                        bf_t = torch.from_numpy(obs["bid_feats"][bid_envs]).to(self.device, non_blocking=True)
-                        mk_t = torch.from_numpy(obs["legal_bid_masks"][bid_envs]).to(self.device, non_blocking=True)
-                        c_bid, _, _ = self.bidder_net.act(bf_t, mk_t, greedy=self.cfg.bid_greedy)
-                        bid_envs_t = torch.from_numpy(bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
-                        chosen_gpu[bid_envs_t] = c_bid.to(torch.int32)
+                    if self.human_pool is not None:
+                        m3_nh_mask = (self.env_match_mode[bid_envs] == 3) & (
+                            cur_players[bid_envs] != self.human_pool.hero_abs_seat[bid_envs]
+                        )
+                        m3_nh_bid_envs = bid_envs[m3_nh_mask]
+                        std_bid_envs = bid_envs[~m3_nh_mask]
+                        if len(m3_nh_bid_envs) > 0:
+                            self.human_pool.select_bids_batched(obs, m3_nh_bid_envs, chosen_gpu)
                     else:
-                        b_np = self.heur_bidder.select_bids(obs, bid_envs)
-                        bid_envs_t = torch.from_numpy(bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
-                        chosen_gpu[bid_envs_t] = torch.from_numpy(b_np).to(self.device, dtype=torch.int32, non_blocking=True)
+                        std_bid_envs = bid_envs
+
+                    if len(std_bid_envs) > 0:
+                        if self.bidder_net is not None:
+                            bf_t = torch.from_numpy(obs["bid_feats"][std_bid_envs]).to(self.device, non_blocking=True)
+                            mk_t = torch.from_numpy(obs["legal_bid_masks"][std_bid_envs]).to(self.device, non_blocking=True)
+                            c_bid, _, _ = self.bidder_net.act(bf_t, mk_t, greedy=self.cfg.bid_greedy)
+                            bid_envs_t = torch.from_numpy(std_bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                            chosen_gpu[bid_envs_t] = c_bid.to(torch.int32)
+                        else:
+                            b_np = self.heur_bidder.select_bids(obs, std_bid_envs)
+                            bid_envs_t = torch.from_numpy(std_bid_envs).to(self.device, dtype=torch.long, non_blocking=True)
+                            chosen_gpu[bid_envs_t] = torch.from_numpy(b_np).to(self.device, dtype=torch.int32, non_blocking=True)
 
                 oracle_t = torch.from_numpy(obs["oracle_feats"]).to(self.device, non_blocking=True)
                 hist_t = torch.from_numpy(obs["history_raw"]).to(self.device, non_blocking=True)
@@ -391,12 +451,20 @@ class CTDEPPOTrainer:
 
                         seat_tr_records.append((seat, tr_envs, w2_local_idx))
 
-                    # Frozen opponent envs for this seat (route carry-over episodes to frozen_actors_prev!)
+                    # Frozen opponent envs for this seat: split historical pool (mode 1/2) vs mode-3 human pool
                     fr_mask = seat_mask & (~trainable_mask)
+                    if self.human_pool is not None:
+                        m3_fr_envs = np.flatnonzero(fr_mask & (self.env_match_mode == 3))
+                        if len(m3_fr_envs) > 0:
+                            self.human_pool.select_plays_batched(obs, seat, m3_fr_envs, chosen_gpu)
+                        hist_fr_mask = fr_mask & (self.env_match_mode != 3)
+                    else:
+                        hist_fr_mask = fr_mask
+
                     for slot_id, (fr_net, fr_tau) in enumerate(
                         ((self.frozen_actors[seat], pool_snap_tau), (self.frozen_actors_prev[seat], self._prev_pool_snap_tau))
                     ):
-                        fr_envs = np.flatnonzero(fr_mask & (self.env_frozen_slot == slot_id))
+                        fr_envs = np.flatnonzero(hist_fr_mask & (self.env_frozen_slot == slot_id))
                         if len(fr_envs) == 0:
                             continue
                         batch = slice_ragged_obs_to_device(obs, fr_envs, self.device, include_groups=False)
@@ -435,6 +503,7 @@ class CTDEPPOTrainer:
                     old_log_probs=c_lp_np,
                     value_probs=p_hat_all[tr_envs],
                     is_selfplay=is_selfplay_env[tr_envs],
+                    match_modes=self.env_match_mode[tr_envs],
                 )
                 step_seat_ids[tr_envs] = seat
                 step_buf_idx[tr_envs] = base_idx + np.arange(len(tr_envs), dtype=np.int32)
@@ -470,22 +539,50 @@ class CTDEPPOTrainer:
 
             # 4. Finalize any completed episodes in global GAE tracker & switch modes on episode boundary
             done_envs = np.flatnonzero(next_obs["dones"] != 0)
+            m3_reset: List[int] = []
             for env_i_np in done_envs:
                 env_i = int(env_i_np)
                 wt = int(next_obs["terminal_winner_teams"][env_i])
                 bid = int(next_obs["terminal_bids"][env_i])
                 self.gae_tracker.finish_episode(env_i, wt, bid_multiplier=bid)
-                if self.env_match_mode[env_i] == 0:
+                cur_m = int(self.env_match_mode[env_i])
+                if cur_m == 0:
                     ep_finished += 1
                     if wt == int(WinnerTeam.LANDLORD):
                         ep_ll_wins += 1
+                elif cur_m == 3 and self.human_pool is not None:
+                    ht_finished += 1
+                    hero_abs = int(self.human_pool.hero_abs_seat[env_i])
+                    ep_ll = int(obs["landlords"][env_i])
+                    ll_won = (wt == int(WinnerTeam.LANDLORD))
+                    if hero_abs == ep_ll:
+                        ht_ll_finished += 1
+                        if ll_won:
+                            ht_ll_wins += 1
+                            ht_score_sum += 3.0 * bid
+                        else:
+                            ht_score_sum -= 3.0 * bid
+                    else:
+                        ht_p_finished += 1
+                        if not ll_won:
+                            ht_p_wins += 1
+                            ht_score_sum += float(bid)
+                        else:
+                            ht_score_sum -= float(bid)
                 self.env_match_mode[env_i] = self.target_match_mode[env_i]
                 self.env_frozen_slot[env_i] = 0
+                if self.env_match_mode[env_i] == 3:
+                    m3_reset.append(env_i)
 
             redealed_envs = np.flatnonzero(next_obs["redealed"] != 0)
             if len(redealed_envs) > 0:
                 self.env_match_mode[redealed_envs] = self.target_match_mode[redealed_envs]
                 self.env_frozen_slot[redealed_envs] = 0
+                for env_i_np in redealed_envs:
+                    if self.env_match_mode[int(env_i_np)] == 3:
+                        m3_reset.append(int(env_i_np))
+            if m3_reset and self.human_pool is not None:
+                self.human_pool.reset_envs(np.asarray(m3_reset, dtype=np.int64))
 
             self.obs = next_obs
 
@@ -518,6 +615,13 @@ class CTDEPPOTrainer:
         if ep_finished > 0:
             metrics["train/selfplay_landlord_win_rate"] = ep_ll_wins / ep_finished
             metrics["train/selfplay_episodes_finished"] = float(ep_finished)
+        if ht_finished > 0:
+            metrics["train/human_table_hero_score"] = ht_score_sum / ht_finished
+            metrics["train/human_table_episodes"] = float(ht_finished)
+            if ht_ll_finished > 0:
+                metrics["train/human_table_ll_wr"] = ht_ll_wins / ht_ll_finished
+            if ht_p_finished > 0:
+                metrics["train/human_table_p_wr"] = ht_p_wins / ht_p_finished
         if w2_free_count > 0:
             metrics["diag/w_ge2_free_norm_logic_entropy"] = float(w2_free_ent_sum_gpu.item()) / w2_free_count
             metrics["diag/w_ge2_free_voluntary_burn_rate"] = w2_free_vol_burn / w2_free_count
@@ -554,16 +658,22 @@ class CTDEPPOTrainer:
             opt = self.actor_opts[seat]
             actor.train()
 
-            # Separate advantage normalization for self-play vs historical-pool buckets so >50% WR vs
-            # weaker historical snapshots never biases pure self-play advantages negative.
+            # Separate advantage normalization across 3 buckets:
+            #   0: pure self-play (weight 1.0)
+            #   1/2: historical pool (weight 1.0)
+            #   3: mode-3 human mixed table (weight cfg.human_table_adv_weight)
             w_adv = buf.advantages * buf.bid_weights
-            sp_mask = buf.is_selfplay
+            mm = buf.match_modes
             norm_adv = np.zeros_like(w_adv, dtype=np.float32)
-            for b_mask in (sp_mask, ~sp_mask):
+            for b_mask, b_scale in (
+                (mm == 0, 1.0),
+                ((mm == 1) | (mm == 2), 1.0),
+                (mm == 3, float(self.cfg.human_table_adv_weight)),
+            ):
                 cnt = int(b_mask.sum())
                 if cnt >= 2:
                     sub = w_adv[b_mask]
-                    norm_adv[b_mask] = (sub - float(sub.mean())) / (float(sub.std()) + 1e-8)
+                    norm_adv[b_mask] = ((sub - float(sub.mean())) / (float(sub.std()) + 1e-8)) * b_scale
                 elif cnt == 1:
                     norm_adv[b_mask] = 0.0
             buf.advantages = norm_adv
@@ -775,24 +885,24 @@ class CTDEPPOTrainer:
         p.parent.mkdir(parents=True, exist_ok=True)
         raw_actors = [self._raw_mod(a) for a in self.actors]
         raw_critic = self._raw_mod(self.critic)
-        torch.save(
-            {
-                "update_count": self.update_count,
-                "total_decision_steps": self.total_decision_steps,
-                "total_raw_steps": self.total_raw_steps,
-                "active_prior_tau": self.active_prior_tau,
-                "history_window": self.cfg.history_window,
-                "model_config": {
-                    "actor": getattr(raw_actors[0], "model_config", None),
-                    "critic": getattr(raw_critic, "model_config", None),
-                },
-                "actors": [a.state_dict() for a in raw_actors],
-                "critic": raw_critic.state_dict(),
-                "actor_opts": [o.state_dict() for o in self.actor_opts],
-                "critic_opt": self.critic_opt.state_dict(),
+        payload = {
+            "update_count": self.update_count,
+            "total_decision_steps": self.total_decision_steps,
+            "total_raw_steps": self.total_raw_steps,
+            "active_prior_tau": self.active_prior_tau,
+            "history_window": self.cfg.history_window,
+            "model_config": {
+                "actor": getattr(raw_actors[0], "model_config", None),
+                "critic": getattr(raw_critic, "model_config", None),
             },
-            p,
-        )
+            "actors": [a.state_dict() for a in raw_actors],
+            "critic": raw_critic.state_dict(),
+            "actor_opts": [o.state_dict() for o in self.actor_opts],
+            "critic_opt": self.critic_opt.state_dict(),
+        }
+        if self.bidder_net is not None:
+            payload["bidder"] = self._raw_mod(self.bidder_net).state_dict()
+        torch.save(payload, p)
 
     def warmstart_from_checkpoint(
         self,
@@ -807,6 +917,13 @@ class CTDEPPOTrainer:
             missing_total += len(res.missing_keys)
         if "critic" in payload:
             self._raw_mod(self.critic).load_state_dict(payload["critic"], strict=True)
+        if self.bidder_net is None and "bidder" in payload:
+            self.bidder_net = BiddingNet().to(self.device).eval()
+            self.bidder_net.load_state_dict(payload["bidder"])
+            for p_b in self.bidder_net.parameters():
+                p_b.requires_grad_(False)
+        if self.human_pool is not None:
+            self.human_pool.sync_v3_snapshot(self.actors, self.bidder_net)
 
         self.update_count = 0
         self.total_decision_steps = 0

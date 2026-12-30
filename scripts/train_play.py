@@ -58,6 +58,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prior-tau-end", type=float, default=0.0)
     p.add_argument("--prior-tau-anneal-steps", type=int, default=2_000_000)
     p.add_argument("--selfplay-ratio", type=float, default=0.80)
+    p.add_argument("--human-table-ratio", type=float, default=0.0, help="Fraction of mode-3 single-seat stylized human mixed tables")
+    p.add_argument("--human-table-adv-weight", type=float, default=0.75, help="Advantage scale on mode-3 human-table bucket")
+    p.add_argument("--human-pool-v1-ckpt", type=str, default="", help="Optional weaker v1 play ckpt for mode-3 human personas")
+    p.add_argument("--human-pool-v1-bid-ckpt", type=str, default="", help="Optional weaker v1/v2 bidder ckpt for mode-3 human personas")
+    p.add_argument("--human-pool-heuristic-prob", type=float, default=0.20, help="Fraction of mode-3 non-hero seats using HeuristicBot")
     p.add_argument("--pool-max-size", type=int, default=20)
     p.add_argument("--pool-add-interval", type=int, default=10)
     p.add_argument("--eval-interval", type=int, default=10)
@@ -113,6 +118,11 @@ def main() -> None:
         prior_tau_end=args.prior_tau_end,
         prior_tau_anneal_steps=args.prior_tau_anneal_steps,
         selfplay_ratio=args.selfplay_ratio,
+        human_table_ratio=args.human_table_ratio,
+        human_table_adv_weight=args.human_table_adv_weight,
+        human_pool_v1_ckpt=args.human_pool_v1_ckpt or None,
+        human_pool_v1_bid_ckpt=args.human_pool_v1_bid_ckpt or None,
+        human_pool_heuristic_prob=args.human_pool_heuristic_prob,
         pool_max_size=args.pool_max_size,
         pool_add_interval_updates=args.pool_add_interval,
         device=args.device,
@@ -251,6 +261,13 @@ def main() -> None:
                 if cfg.use_aux_belief
                 else ""
             )
+            ht_str = (
+                f" | HT(sc={all_m.get('train/human_table_hero_score', 0.0):+.2f},"
+                f"LL={all_m.get('train/human_table_ll_wr', 0.0)*100:4.1f}%,"
+                f"P={all_m.get('train/human_table_p_wr', 0.0)*100:4.1f}%)"
+                if cfg.human_table_ratio > 0.0 and "train/human_table_hero_score" in all_m
+                else ""
+            )
             print(
                 f"[Upd {trainer.update_count:04d}/{args.total_updates} | {elap_h:4.2f}h (ETA {eta_h:4.2f}h) | "
                 f"Steps {step/1e6:6.2f}M | Roll {all_m['perf/rollout_sec']:.1f}s Upd {all_m['perf/update_sec']:.1f}s ({eff_sps/1e3:.1f}k/s)] "
@@ -258,7 +275,7 @@ def main() -> None:
                 f"LL_WR={all_m.get('train/selfplay_landlord_win_rate', 0.0)*100:4.1f}% | "
                 f"Ent={ent_str} KL={kl_avg:.4f} | "
                 f"W>=2(ent={w2_ent:.3f}, burn={w2_burn:4.1f}%) | "
-                f"maxA={int(all_m.get('diag/max_actions_seen', 0))} tau={prior_tau:.2f}{aux_str}",
+                f"maxA={int(all_m.get('diag/max_actions_seen', 0))} tau={prior_tau:.2f}{aux_str}{ht_str}",
                 flush=True,
             )
 
